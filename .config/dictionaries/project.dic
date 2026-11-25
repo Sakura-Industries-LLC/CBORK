@@ -32,6 +32,7 @@ Bradner
 CBOR
 CDDL
 CDNI
+CFLAGS
 CHAR
 CIPHERTEXT
 COSE
@@ -46,6 +47,7 @@ Cordell
 Cplusplus
 Crocker
 Ctlop
+DBUS
 DIGIT
 DNTLS
 DQUOTE
@@ -166,12 +168,14 @@ RFCXXXX
 RPAREN
 RSASSA
 RULENAME
+RUSTFLAGS
 Reprompts
 Rescorla
 Rheinstrasse
 Rohan
 Rundgren
 SCHAR
+SDKROOT
 SDNV
 SDNV's
 SDNVs
@@ -217,9 +221,11 @@ Wahlstroem
 Wilshire
 Wmissing
 Wunused
+XWIN
 Yaron
 Yasskin
 Yergeau
+ZIGBUILD
 Zhang
 Zhou
 Zonetype
@@ -383,11 +389,13 @@ intlike
 ints
 iodef
 isnan
+jemalloc
 joinability
 jsonseq
 keyp
 keytype
 kilometrage
+kizz
 lacnic
 lblank
 lcalpha
@@ -432,6 +440,7 @@ mlkem768-x25519-pubkey-abnf
 mlkem768-x25519-public-key-abnf
 mmdef
 mqtt
+msvc
 multimaps
 multipartnumeric
 multiset
@@ -559,7 +568,9 @@ sprintf
 sqstr
 standardise
 standardised
+starlark
 startrawdelim
+startswith
 stdlib
 streamstring
 strongconnect
@@ -630,6 +641,8 @@ xhash-abnf
 xhash-abnfb
 xhead
 xmlschema
+xwin
+zigbuild
 zstd
 Éric
 Übergrößenträger

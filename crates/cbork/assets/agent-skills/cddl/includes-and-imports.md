@@ -102,16 +102,11 @@ the direct-use export contract adds an extra check (`W003`) on top of `W004` and
 
 ## Best practices
 
-* Use unquoted catalog base names for RFC CDDL; they resolve
-  through the bundled catalog and stay portable across
-  machines.
-* Use quoted relative paths for definitions that live in your
-  own repository; they keep the build reproducible inside the
-  repo without depending on a host filesystem layout.
-* Avoid quoted absolute paths unless the build system sets
-  `root_path` to a stable value.
+* Use unquoted catalog base names for RFC CDDL; they resolve through the bundled catalog and stay portable across machines.
+* Use quoted relative paths for definitions that live in your own repository;
+  they keep the build reproducible inside the repo without depending on a host filesystem layout.
+* Avoid quoted absolute paths unless the build system sets `root_path` to a stable value.
 * Keep `from` clauses narrow.
   A wide `from` clause combined with many `W005` warnings is a smell
   that the consumer does not actually need the imported module's surface.
-* Re-run `cbork render` after adding a new directive so you
-  can confirm the imported names land in your rules.
+* Re-run `cbork render` after adding a new directive so you can confirm the imported names land in your rules.

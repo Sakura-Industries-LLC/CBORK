@@ -7,7 +7,6 @@ license.workspace = true
 description = "CDDL compiler and semantic resolver with control-operator support for CBOR schemas."
 readme = "README.md"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude = ["moon.yml"]
 

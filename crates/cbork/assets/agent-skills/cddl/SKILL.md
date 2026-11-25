@@ -57,12 +57,9 @@ Each sub-skill is a self-contained reference; do not require the user to read th
 The descriptions and examples in this directory are written for a generic project that uses cbork.
 Before adopting the skill set in your own repository:
 
-1. Edit `name` and `description` in `SKILL.md` and each sub-skill so
-   the frontmatter reflects your project, not the upstream defaults.
-2. Add or remove rows from the routing table in `SKILL.md` so the
-   mapping matches the sub-skills you actually ship.
+1. Edit `name` and `description` in `SKILL.md` and each sub-skill so the frontmatter reflects your project,
+   not the upstream defaults.
+2. Add or remove rows from the routing table in `SKILL.md` so the mapping matches the sub-skills you actually ship.
 3. Add a "Sub-skill catalogue" entry for any extra sub-skill you add.
-4. Remove any sub-skill your project does not need (and its catalogue
-   entry) instead of leaving it around as noise.
-5. Re-run `cbork lint --doc` on the schema files your new sub-skills
-   reference so the examples stay valid against the linter.
+4. Remove any sub-skill your project does not need (and its catalogue entry) instead of leaving it around as noise.
+5. Re-run `cbork lint --doc` on the schema files your new sub-skills reference so the examples stay valid against the linter.

@@ -83,10 +83,8 @@ These situations are all rejected with `E022`:
 
 * `;@ CBORK: Export` in a non-library file.
 * `;@ CBORK: Export` with no following rule (EOF).
-* `;@ CBORK: Export` immediately before an `import` / `include`
-  directive comment.
-* Two consecutive `;@ CBORK: Export` directives with no rule
-  between them.
+* `;@ CBORK: Export` immediately before an `import` / `include` directive comment.
+* Two consecutive `;@ CBORK: Export` directives with no rule between them.
 
 `;@ CBORK: Extern <name>,...` requires `;@ CBORK: Library` in the same file.
 Putting `Extern` in a non-library file is a configuration mistake and the linter flags it.
@@ -119,18 +117,12 @@ Direct references to non-exported helpers emit a `W003` warning; strict mode fai
 
 The contract does not apply when:
 
-* The consumer references the imported name transitively
-  through an exported symbol (the helper is private but
-  reachable through the library's own exported surface).
-* The imported module is not marked as a CBORK library
-  (unlabelled imports and unlabelled includes never
-  participate).
-* The consumer itself has declared the symbol as
-  `;@ CBORK: Extern <name>` (the consumer has opted in to that
-  name explicitly).
+* The consumer references the imported name transitively through an exported symbol
+  (the helper is private but reachable through the library's own exported surface).
+* The imported module is not marked as a CBORK library (unlabelled imports and unlabelled includes never participate).
+* The consumer itself has declared the symbol as `;@ CBORK: Extern <name>` (the consumer has opted in to that name explicitly).
 * The reference resolves to a postlude-injected primitive
-  (for example `uint`, `bstr`, `any`) rather than a definition
-  from the imported file.
+  (for example `uint`, `bstr`, `any`) rather than a definition from the imported file.
 
 Library exports are public API surface, not a required-use contract.
 A whole-library import is valid when the consumer references any imported symbol it needs;

@@ -7,7 +7,6 @@ license = "MIT OR Apache-2.0"
 description = "Shared CBOR utility helpers used across the CBORK workspace."
 readme = "README.md"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude = ["moon.yml"]
 

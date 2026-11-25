@@ -273,14 +273,10 @@ The target filename is classified by how it is written:
 * **Unquoted base names** (e.g. `rfc9052`) are *default standard CDDL documents*
   and resolve through the compile-time catalog ([`cddl/rfc-std/`][cddl-rfc-std]).
   Two imports of the same base name produce rules with the same source origin (`catalog:<name>`), so re-imports compose cleanly.
-* **Quoted relative paths** (e.g. `"./somedir/file.cddl"` or
-  `"../common.cddl"`) are resolved **relative to the CDDL file in
-  which the directive appears**, and the file content is read from the
-  local filesystem.
-* **Quoted absolute paths** (anything starting with `/`, e.g.
-  `"/repo/root/file.cddl"`) are resolved against the logical `root_path`
-  passed to the compiler, which anchors absolute includes to a known
-  filesystem root so the build is reproducible.
+* **Quoted relative paths** (e.g. `"./somedir/file.cddl"` or `"../common.cddl"`) are resolved
+  **relative to the CDDL file in which the directive appears**, and the file content is read from the local filesystem.
+* **Quoted absolute paths** (anything starting with `/`, e.g. `"/repo/root/file.cddl"`) are resolved against the logical `root_path`
+  passed to the compiler, which anchors absolute includes to a known filesystem root so the build is reproducible.
 
 Every form is read from the local filesystem
 (or from the in-tree catalog for base names); `cbork` never downloads or fetches from a network.
@@ -403,9 +399,8 @@ To work on this repository locally you need:
 
 * [`just`](https://github.com/casey/just) — the task runner that drives everything below
 * [Podman][podman] — the container runtime used by the shared validation flow
-* the [`sakura-dev-tools`][sakura-dev-tools] build image, which provides
-  `moon`, `rustup`/`cargo`, `cargo deny`, `cargo-nextest`, `rumdl`, and
-  `cspell` (the `just` recipes below build it on demand)
+* the [`sakura-dev-tools`][sakura-dev-tools] build image, which provides `moon`, `rustup`/`cargo`, `cargo deny`, `cargo-nextest`,
+  `rumdl`, and `cspell` (the `just` recipes below build it on demand)
 
 The shared validation flow is containerized:
 
@@ -416,6 +411,8 @@ just fix-ci
 This builds the shared tools image if needed, then runs `moon run :fix && moon run :ci` inside the container.
 For a single side of that flow, use `just fix` or `just ci`.
 To bypass the container and run moon directly on the host, use `just local fix` / `just local ci`.
+
+On x86-64 Linux, the [Kizz build and checks](kizz.md) also cover native builds and cross-compilation for the release matrix.
 
 The `cbork` Rust crate, the `cbork-cddl-*` Rust crates,
 and the supporting documentation under `rfc/` and `cddl/` are worked on through the same container flow.

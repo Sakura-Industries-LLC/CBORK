@@ -10,11 +10,9 @@ This extension provides the language client integration that makes CDDL editing 
   (the `extension.toml` `[grammars.cddl]` section pins the source repo and ref).
   The grammar source is *not* vendored into this repository;
   the `grammars/` directory is gitignored and populated by the Zed extension loader on first install.
-* **Language config** — `languages/cddl/config.toml` declares the
-  language name, grammar, and file suffixes.
-* **Editor queries** — `languages/cddl/{brackets,highlights,outline}.scm`
-  are tree-sitter queries that drive bracket matching, syntax highlighting,
-  and the document outline in Zed.
+* **Language config** — `languages/cddl/config.toml` declares the language name, grammar, and file suffixes.
+* **Editor queries** — `languages/cddl/{brackets,highlights,outline}.scm` are tree-sitter queries that drive bracket matching,
+  syntax highlighting, and the document outline in Zed.
 
 ## Usage
 
@@ -22,8 +20,7 @@ Install the extension from inside Zed:
 
 1. Open the command palette and choose `zed: install dev extension`.
 2. Point Zed at this directory: `extension/zed/`.
-3. Open any `.cddl` file — Zed will pull the grammar from the URL above
-   and start highlighting and outlining the document.
+3. Open any `.cddl` file — Zed will pull the grammar from the URL above and start highlighting and outlining the document.
 
 ## License
 

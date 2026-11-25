@@ -7,7 +7,6 @@ license = "AGPL-3.0-only"
 description = "Command-line tool for CDDL linting, validation, and effective CDDL rendering for CBOR schemas."
 readme = "README.md"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude = ["moon.yml"]
 

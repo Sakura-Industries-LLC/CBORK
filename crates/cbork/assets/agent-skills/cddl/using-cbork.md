@@ -64,10 +64,8 @@ Read it when:
 
 * A generic expansion looks wrong.
 * A socket plug fills a different type than you expected.
-* A nested control operator hides the real carrier and you
-  need to see the rendered shape.
-* `.within` produces an `E030` diagnostic and you want to see
-  what the compiler actually compared.
+* A nested control operator hides the real carrier and you need to see the rendered shape.
+* `.within` produces an `E030` diagnostic and you want to see what the compiler actually compared.
 
 The rendered output is also what drives the `.within` and `.and` subtype diagnostics —
 so a clean render and a clean lint are closely related.
@@ -124,11 +122,9 @@ cbork --no-fail lint --summary --recursive schemas/
 it only overrides the process exit code.
 Use it when you want diagnostics visible without breaking the job:
 
-* Advisory or reporting runs in CI where the diagnostics
-  should be visible but should not break the job.
+* Advisory or reporting runs in CI where the diagnostics should be visible but should not break the job.
 * Staged adoption of new lint rules.
-* Local bulk-audit workflows where you want a complete report
-  and a zero shell status.
+* Local bulk-audit workflows where you want a complete report and a zero shell status.
 
 Parse/usage errors that occur before a subcommand runs
 (for example, an unknown flag rejected by the argument parser) still produce a non-zero exit.

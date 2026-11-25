@@ -7,7 +7,6 @@ license.workspace = true
 description = "CBOR Extended Diagnostic Notation (EDN) parser and encoder for the CBORK workspace."
 readme = "README.md"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude = ["moon.yml"]
 

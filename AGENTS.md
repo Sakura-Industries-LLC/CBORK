@@ -6,18 +6,14 @@ It applies to the entire repository unless a more specific `AGENTS.md` exists in
 ## General Principles
 
 * Make **small, targeted changes** that directly address the user's request.
-* Prefer **clarity and correctness** over cleverness; do not refactor broadly
-  unless explicitly asked.
-* Keep existing project structure, naming, and file layout intact unless there
-  is a strong reason to change it.
-* When in doubt about intent (spec vs implementation vs docs), **ask the user**
-  rather than guessing.
+* Prefer **clarity and correctness** over cleverness; do not refactor broadly unless explicitly asked.
+* Keep existing project structure, naming, and file layout intact unless there is a strong reason to change it.
+* When in doubt about intent (spec vs implementation vs docs), **ask the user** rather than guessing.
 
 ## Crate Workspace
 
 * The Rust workspace is the top-level `Cargo.toml`; crates live under `crates/`.
-* Follow the existing module layout and crate boundaries; do not split or merge
-  crates without explicit direction.
+* Follow the existing module layout and crate boundaries; do not split or merge crates without explicit direction.
 * Match the existing style and patterns.
   The workspace enforces a strict clippy/lints setup via `[workspace.lints]`; do not relax it locally.
 * For validation, run `just fix-ci` (containerized, recommended).
@@ -45,8 +41,8 @@ It applies to the entire repository unless a more specific `AGENTS.md` exists in
     * Respect the "one sentence per line" convention where it is used.
     * Keep headings, link styles, and admonitions consistent with nearby text.
 * The repository is rumdl-linted; `just fix` auto-fixes what it can.
-* When adding terminology that is likely to trigger the spell checker, add it
-  to `.config/dictionaries/project.dic` in **sorted order**.
+* When adding terminology that is likely to trigger the spell checker,
+  add it to `.config/dictionaries/project.dic` in **sorted order**.
 * If the user asks for validation, suggest or run:
     * `just fix-ci`
 
@@ -68,15 +64,13 @@ It applies to the entire repository unless a more specific `AGENTS.md` exists in
 ## Zed Extension and Tree-sitter Grammar
 
 * The Zed extension lives under `extension/zed/` (a normal part of this project).
-* The tree-sitter grammar under `extension/zed/grammars/cddl/` is *not* part of
-  this repository's source — the `grammars/` directory is gitignored and the
-  grammar is pulled at extension install time from
-  `https://github.com/Sakura-Industries-LLC/tree-sitter-cddl.git` (see
-  `extension/zed/extension.toml` `[grammars.cddl]`).
-* Files committed under `extension/zed/` (the manifest, the LICENSE, and the
-  language client config in `languages/cddl/`) are licensed under
-  `GPL-3.0-or-later`; the pulled grammar travels with its own `MIT OR Apache-2.0`
-  license from the upstream tree-sitter-cddl project.
+* The tree-sitter grammar under `extension/zed/grammars/cddl/` is *not* part of this repository's source —
+  the `grammars/` directory is gitignored
+  and the grammar is pulled at extension install time from `https://github.com/Sakura-Industries-LLC/tree-sitter-cddl.git`
+  (see `extension/zed/extension.toml` `[grammars.cddl]`).
+* Files committed under `extension/zed/` (the manifest, the LICENSE, and the language client config in `languages/cddl/`) are
+  licensed under `GPL-3.0-or-later`; the pulled grammar travels with its own `MIT OR Apache-2.0` license from the upstream
+  tree-sitter-cddl project.
 
 ## Commands and Validation
 
@@ -84,9 +78,8 @@ The minimum local tooling is:
 
 * [`just`](https://github.com/casey/just) — the task runner
 * [Podman](https://podman.io/) — the container runtime
-* the [`sakura-dev-tools`](https://github.com/Sakura-Industries-LLC/CBORK)
-  build image, which provides `moon`, `rustup`/`cargo`, `cargo deny`,
-  `cargo-nextest`, `rumdl`, and `cspell` (the `just` recipes build it on demand)
+* the [`sakura-dev-tools`](https://github.com/Sakura-Industries-LLC/CBORK) build image, which provides `moon`, `rustup`/`cargo`,
+  `cargo deny`, `cargo-nextest`, `rumdl`, and `cspell` (the `just` recipes build it on demand)
 
 Primary check (recommended): `just fix-ci` — containerized, runs via Podman, includes license checks via `cargo deny`.
 
@@ -97,8 +90,7 @@ NEVER, run the underlying `moon run root:markdown-check root:spell-check`.
 
 * Do not:
     * Change licensing files, `CODE_OF_CONDUCT.md`, or security policies.
-    * Introduce breaking API changes (in Rust or Python) without calling that
-      out explicitly to the user.
+    * Introduce breaking API changes (in Rust or Python) without calling that out explicitly to the user.
     * Mass‑reformat the entire repo; limit formatting to files you touch.
-* Avoid speculative “cleanup” in areas unrelated to the user’s request, even
-  if you notice possible improvements; mention them in your summary instead.
+* Avoid speculative “cleanup” in areas unrelated to the user’s request, even if you notice possible improvements;
+  mention them in your summary instead.

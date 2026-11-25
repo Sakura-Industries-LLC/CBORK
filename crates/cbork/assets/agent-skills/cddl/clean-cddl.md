@@ -32,10 +32,8 @@ message-signature = [...]
 
 Avoid:
 
-* Hungarian-style prefixes (`t_`, `s_`, `a_`); the CDDL type
-  system already conveys "this is a `tstr`".
-* Single-letter rule names except for very local helper types
-  that are inlined into one rule and never cross-referenced.
+* Hungarian-style prefixes (`t_`, `s_`, `a_`); the CDDL type system already conveys "this is a `tstr`".
+* Single-letter rule names except for very local helper types that are inlined into one rule and never cross-referenced.
 
 A descriptive name lets `cbork render` show a meaningful expansion when the rule is substituted into a generic or socket.
 
@@ -164,24 +162,18 @@ Use `;#` only for `include` / `import` directives — see `includes-and-imports.
 `cbork lint` reports rules that no other rule references and that are not exported.
 Keep that in mind:
 
-* Helpers used by exactly one exported rule are fine to keep
-  in the same file as private `=` rules.
-* Helpers shared by multiple exported rules belong in their own
-  library file with `;@ CBORK: Library` and `;@ CBORK: Export`;
+* Helpers used by exactly one exported rule are fine to keep in the same file as private `=` rules.
+* Helpers shared by multiple exported rules belong in their own library file with `;@ CBORK: Library` and `;@ CBORK: Export`;
   see `library-directives.md`.
-* Rules you keep purely for documentation should be exported or
-  the linter will eventually warn that they are unreachable.
+* Rules you keep purely for documentation should be exported or the linter will eventually warn that they are unreachable.
 
 ## How cbork audits this
 
 `cbork lint` reports:
 
-* Unused or unreachable rules (the reachability pruner drops
-  them; the linter notes the drop).
-* Rules that break the export contract when the file is a
-  CBORK library (`W003`); see `library-directives.md`.
-* Documentation gaps (`cbork lint --doc`); see
-  `doc-comments.md`.
+* Unused or unreachable rules (the reachability pruner drops them; the linter notes the drop).
+* Rules that break the export contract when the file is a CBORK library (`W003`); see `library-directives.md`.
+* Documentation gaps (`cbork lint --doc`); see `doc-comments.md`.
 * Subtype mismatches in `.within` (`E030`); see `within.md`.
 
 `cbork render` produces the effective CDDL that the compiler actually reasons about.

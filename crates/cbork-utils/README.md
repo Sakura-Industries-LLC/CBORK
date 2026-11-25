@@ -8,10 +8,8 @@ Shared CBOR utility helpers used across the CBORK workspace.
 (`array`, `map`, `decode_helper`, `decode_context`, `deterministic_helper`, `with_cbor_bytes`) shared by the rest of the workspace.
 They wrap `minicbor` and add:
 
-* a typed `Array` / `Map` view that preserves original CBOR bytes
-  alongside the decoded value (via `WithCborBytes`)
-* a deterministic-encoding validator (used by the `cbork` CLI's
-  `--deterministic` / strict-mode passes)
+* a typed `Array` / `Map` view that preserves original CBOR bytes alongside the decoded value (via `WithCborBytes`)
+* a deterministic-encoding validator (used by the `cbork` CLI's `--deterministic` / strict-mode passes)
 * helper functions for typed decoding of common CBOR shapes
 
 This crate is primarily consumed by `cbork`, `cbork-cddl-compiler`, and `cbork-edn`;

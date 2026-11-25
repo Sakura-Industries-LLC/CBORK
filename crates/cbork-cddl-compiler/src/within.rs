@@ -2486,7 +2486,8 @@ fn collect_control_conflicts(
         },
         // Encryption wrapper compatibility matrix (Step 5.11):
         // * `.x-enc` is within `.x-enc` (already covered by `a == b`).
-        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression algorithm.
+        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression
+        //   algorithm.
         // * `.x-hash` is not within `.x-enc`.
         // * The compression family does not subtype the encryption family and vice versa.
         (ControlOp::XEnc, ControlOp::XHash | _) | (ControlOp::XHash, ControlOp::XEnc)
@@ -2989,12 +2990,13 @@ fn is_control_subtype(
             Err(".prefpseq is broader than .dtrmseq".to_owned())
         },
         // Compression annotation compatibility matrix:
-        // * A named algorithm (`.x-brotli`/`.x-zstd`/`.x-gzip`/`.x-deflate`) is within the generic
-        //   `.x-compressed` (the carrier is compatible and the controller must subtype).
-        // * The generic `.x-compressed` is *not* within a named algorithm: the generic is broader
-        //   than any specific algorithm.
-        // * Two different named algorithms are not mutually within each other: a brotli-compressed
-        //   value is not a zstd-compressed value.
+        // * A named algorithm (`.x-brotli`/`.x-zstd`/`.x-gzip`/`.x-deflate`) is within
+        //   the generic `.x-compressed` (the carrier is compatible and the controller
+        //   must subtype).
+        // * The generic `.x-compressed` is *not* within a named algorithm: the generic is
+        //   broader than any specific algorithm.
+        // * Two different named algorithms are not mutually within each other: a
+        //   brotli-compressed value is not a zstd-compressed value.
         (named, ControlOp::XCompressed) if named.is_compression_named() => {
             is_subtype_impl(lctrl, rctrl, defs, visited).map_err(|e| format!("controller: {e}"))
         },
@@ -3009,8 +3011,10 @@ fn is_control_subtype(
             ))
         },
         // Encryption / hash wrapper compatibility matrix (Step 5.11):
-        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression algorithm.
-        // * `.x-hash` is not within `.x-enc`, `.x-compressed`, or any named compression algorithm.
+        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression
+        //   algorithm.
+        // * `.x-hash` is not within `.x-enc`, `.x-compressed`, or any named compression
+        //   algorithm.
         (lop, rop)
             if lop.is_encryption()
                 || rop.is_encryption()

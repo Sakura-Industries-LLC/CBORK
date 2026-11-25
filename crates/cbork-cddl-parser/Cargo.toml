@@ -9,7 +9,6 @@ license = "MIT OR Apache-2.0"
 description = "Parser and validator for the CDDL grammar defined in RFC 8610 and its updates."
 readme = "README.md"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude = ["moon.yml"]
 

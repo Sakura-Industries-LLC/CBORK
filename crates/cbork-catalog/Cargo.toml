@@ -9,7 +9,6 @@ license.workspace = true
 description = "Compiled catalog of well-known CDDL and CBOR names used across the CBORK workspace."
 readme = "README.md"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude = ["moon.yml"]
 
