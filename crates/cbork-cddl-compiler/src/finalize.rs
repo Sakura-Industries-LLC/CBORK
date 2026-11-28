@@ -827,7 +827,10 @@ pub(crate) fn detect_unreferenced_top_level_definitions(compiled: &mut CompiledC
         None => return,
     };
     let edges = current_source_top_level_edges(&compiled.user_nodes, &compiled.source_path);
-    let reachable = current_source_reachable_top_level_names(&edges, &root_name);
+    let mut reachable = current_source_reachable_top_level_names(&edges, &root_name);
+    for exported in &compiled.exported_names {
+        reachable.extend(current_source_reachable_top_level_names(&edges, exported));
+    }
     let order = sites
         .iter()
         .enumerate()

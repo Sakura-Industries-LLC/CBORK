@@ -1173,6 +1173,30 @@ mod tests {
     }
 
     #[test]
+    fn lint_exported_rules_are_reachability_roots() {
+        let path = write_temp_file(
+            "lint_exported_reachability.cddl",
+            ";@ CBORK: Library\nroot = uint\n;@ CBORK: Export\npublic-rule = helper\nhelper = tstr\nunused = bool\n",
+        );
+        let compiled = check_file(&path).expect("library should compile");
+        let unreferenced: Vec<_> = compiled
+            .warnings
+            .iter()
+            .filter(|d| d.code == "E020")
+            .collect();
+        assert!(
+            unreferenced.iter().any(|d| d.message.contains("`unused`")),
+            "{unreferenced:#?}"
+        );
+        assert!(
+            !unreferenced
+                .iter()
+                .any(|d| d.message.contains("`public-rule`") || d.message.contains("`helper`")),
+            "{unreferenced:#?}"
+        );
+    }
+
+    #[test]
     fn lint_succeeds_for_library_with_unresolved_external_names() {
         let path = write_temp_file(
             "lint_library_external_refs.cddl",
