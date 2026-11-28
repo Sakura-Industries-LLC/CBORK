@@ -5240,7 +5240,7 @@ fn validate_grpchoice_map(
         return false;
     };
 
-    for grpent in grpent_nodes {
+    for (member_index, grpent) in grpent_nodes.iter().copied().enumerate() {
         let Some(body) = find_grpent_body(grpent) else {
             issues.push(ValidationIssue::new(
                 path.to_owned(),
@@ -5263,6 +5263,64 @@ fn validate_grpchoice_map(
                 used,
                 path,
                 issues,
+            ) {
+                return false;
+            }
+            continue;
+        }
+
+        if (occur == "*" || occur == "+")
+            && require_all_used
+            && grpent_nodes.get(member_index..).is_some_and(|remaining| {
+                !remaining_map_keys_feasible(compiled, definitions, remaining, entries, used)
+            })
+        {
+            issues.push(ValidationIssue::new(
+                path.to_owned(),
+                "no trailing map entries",
+                "unmatched map entry",
+                Some("map had extra entries".to_owned()),
+            ));
+            return false;
+        }
+
+        if (occur == "*" || occur == "+")
+            && grpent_nodes
+                .get(member_index + 1..)
+                .is_some_and(|siblings| {
+                    !required_map_siblings_feasible(compiled, definitions, siblings, entries, used)
+                })
+        {
+            issues.push(ValidationIssue::new(
+                path.to_owned(),
+                "matching required map entries",
+                "no distinct matches",
+                Some("required map siblings cannot be satisfied".to_owned()),
+            ));
+            return false;
+        }
+
+        if occur == "*" || occur == "+" {
+            let reservation = if require_all_used {
+                grpent_nodes.get(member_index + 1..).and_then(|siblings| {
+                    map_sibling_reservations(compiled, definitions, siblings, entries, used)
+                })
+            } else {
+                None
+            };
+            if !validate_repeated_map_member(
+                compiled,
+                definitions,
+                memberkey,
+                body,
+                occur,
+                entries,
+                used,
+                path,
+                issues,
+                reservation.is_some(),
+                reservation.as_ref().map_or(&[], |(required, _)| required),
+                reservation.as_ref().map_or(&[], |(_, optional)| optional),
             ) {
                 return false;
             }
@@ -5328,6 +5386,290 @@ fn validate_grpchoice_map(
     }
 
     issues.is_empty()
+}
+
+/// Reject only entries incompatible with every remaining keyed member.
+fn remaining_map_keys_feasible(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    remaining: &[&WrappedNode],
+    entries: &[MapEntry],
+    used: &[bool],
+) -> bool {
+    let members: Option<Vec<_>> = remaining
+        .iter()
+        .map(|member| Some((find_memberkey(member)?, find_grpent_body(member)?)))
+        .collect();
+    let Some(members) = members else {
+        // A nested group may consume entries in ways this check cannot predict.
+        return true;
+    };
+    entries.iter().enumerate().all(|(index, entry)| {
+        used.get(index).copied().unwrap_or(false)
+            || members.iter().any(|(key, body)| {
+                let key_matches = if let Some(bareword) = memberkey_bareword_text(key) {
+                    matches!(&entry.key, Value::Text(actual) if actual == bareword)
+                } else {
+                    map_value_might_match(compiled, definitions, key, &entry.key)
+                };
+                key_matches && map_value_might_match(compiled, definitions, body, &entry.value)
+            })
+    })
+}
+
+/// Check whether known required keyed siblings can each consume a distinct entry.
+fn required_map_siblings_feasible(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    siblings: &[&WrappedNode],
+    entries: &[MapEntry],
+    used: &[bool],
+) -> bool {
+    let mut candidates = Vec::new();
+    for sibling in siblings {
+        if !matches!(grpent_occurrence(sibling), "" | "+") {
+            continue;
+        }
+        let (Some(key), Some(body)) = (find_memberkey(sibling), find_grpent_body(sibling)) else {
+            continue;
+        };
+        let mut excluded = used.to_vec();
+        let mut matches = Vec::new();
+        while let Some((index, entry)) =
+            find_matching_map_entry(compiled, definitions, Some(key), entries, &excluded)
+        {
+            if map_value_might_match(compiled, definitions, body, &entry.value) {
+                matches.push(index);
+            }
+            let Some(slot) = excluded.get_mut(index) else {
+                return true;
+            };
+            *slot = true;
+        }
+        candidates.push(matches);
+    }
+    let mut owners = vec![None; entries.len()];
+    for sibling in 0..candidates.len() {
+        let mut seen = vec![false; entries.len()];
+        if !assign_required_map_sibling(sibling, &candidates, &mut owners, &mut seen) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Find an augmenting path for one required sibling.
+fn assign_required_map_sibling(
+    sibling: usize,
+    candidates: &[Vec<usize>],
+    owners: &mut [Option<usize>],
+    seen: &mut [bool],
+) -> bool {
+    let Some(indices) = candidates.get(sibling) else {
+        return false;
+    };
+    for &index in indices {
+        let Some(visited) = seen.get_mut(index) else {
+            continue;
+        };
+        if *visited {
+            continue;
+        }
+        *visited = true;
+        let Some(owner) = owners.get(index).copied() else {
+            continue;
+        };
+        if owner.is_none_or(|other| assign_required_map_sibling(other, candidates, owners, seen))
+            && let Some(slot) = owners.get_mut(index)
+        {
+            *slot = Some(sibling);
+            return true;
+        }
+    }
+    false
+}
+
+/// Identify forced sibling entries and entries that other siblings might consume.
+fn map_sibling_reservations(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    siblings: &[&WrappedNode],
+    entries: &[MapEntry],
+    used: &[bool],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+    for sibling in siblings {
+        if matches!(grpent_occurrence(sibling), "?" | "*" | "+") {
+            let key = find_memberkey(sibling)?;
+            let body = find_grpent_body(sibling)?;
+            let mut excluded = used.to_vec();
+            while let Some((index, entry)) =
+                find_matching_map_entry(compiled, definitions, Some(key), entries, &excluded)
+            {
+                if map_value_might_match(compiled, definitions, body, &entry.value) {
+                    optional.push(index);
+                }
+                *excluded.get_mut(index)? = true;
+            }
+        } else {
+            let index = uniquely_required_map_entry(compiled, definitions, sibling, entries, used)?;
+            if required.contains(&index) {
+                return None;
+            }
+            required.push(index);
+        }
+    }
+    Some((required, optional))
+}
+
+/// Discard a sibling candidate only when its value conclusively cannot match.
+fn map_value_might_match(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    body: &WrappedNode,
+    value: &Value,
+) -> bool {
+    let warning_len = validation_warning_count();
+    let note_len = schema_note_count();
+    let mut issues = Vec::new();
+    MAP_REPLAYS.with_borrow_mut(|stack| stack.push(MapReplay::default()));
+    validate_schema_node(
+        compiled,
+        definitions,
+        body,
+        value,
+        &mut Vec::new(),
+        &mut issues,
+    );
+    let has_choices = MAP_REPLAYS
+        .with_borrow_mut(|stack| stack.pop().is_none_or(|replay| !replay.choices.is_empty()));
+    truncate_validation_warnings(warning_len);
+    truncate_current_schema_notes(note_len);
+    issues.is_empty() || has_choices || MAP_REPLAY_BUDGET.with_borrow(|budget| budget.1)
+}
+
+/// Reserve an entry only when a required keyed sibling has exactly one key match.
+fn uniquely_required_map_entry(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    sibling: &WrappedNode,
+    entries: &[MapEntry],
+    used: &[bool],
+) -> Option<usize> {
+    if !grpent_occurrence(sibling).is_empty() {
+        return None;
+    }
+    let key = find_memberkey(sibling)?;
+    let (index, _) = find_matching_map_entry(compiled, definitions, Some(key), entries, used)?;
+    let mut excluded = used.to_vec();
+    *excluded.get_mut(index)? = true;
+    if find_matching_map_entry(compiled, definitions, Some(key), entries, &excluded).is_some() {
+        return None;
+    }
+    Some(index)
+}
+
+/// Match repeated keyed entries, retaining choices for later siblings.
+fn validate_repeated_map_member(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    memberkey: Option<&WrappedNode>,
+    body: &WrappedNode,
+    occur: &str,
+    entries: &[MapEntry],
+    used: &mut [bool],
+    path: &[PathStep],
+    issues: &mut Vec<ValidationIssue>,
+    must_consume_all: bool,
+    reserved: &[usize],
+    optional: &[usize],
+) -> bool {
+    let mut count = 0;
+    let mut next_index = 0;
+    loop {
+        let mut excluded = used.to_vec();
+        for index in reserved {
+            if let Some(slot) = excluded.get_mut(*index) {
+                *slot = true;
+            }
+        }
+        for slot in excluded.iter_mut().take(next_index) {
+            *slot = true;
+        }
+        let mut candidates = Vec::new();
+        while let Some((index, entry)) =
+            find_matching_map_entry(compiled, definitions, memberkey, entries, &excluded)
+        {
+            candidates.push((index, entry));
+            let Some(slot) = excluded.get_mut(index) else {
+                return false;
+            };
+            *slot = true;
+        }
+        let may_stop = occur == "*" || count > 0;
+        if candidates.is_empty() {
+            if may_stop {
+                return true;
+            }
+            issues.push(ValidationIssue::new(
+                path.to_owned(),
+                "a matching map entry",
+                "no match",
+                Some("required map entry was missing".to_owned()),
+            ));
+            return false;
+        }
+        let choice = if must_consume_all {
+            0
+        } else {
+            map_choice(candidates.len() + usize::from(may_stop))
+        };
+        if choice == candidates.len() {
+            return true;
+        }
+        let Some(&(index, entry)) = candidates.get(choice) else {
+            return false;
+        };
+        if must_consume_all && optional.contains(&index) && map_choice(2) == 1 {
+            next_index = index + 1;
+            continue;
+        }
+        let mut key_path = path.to_owned();
+        key_path.push(PathStep::MapKey(index));
+        let mut value_path = path.to_owned();
+        value_path.push(PathStep::MapValue(index));
+        let previous_issues = issues.len();
+        if let Some(key_node) = memberkey {
+            record_schema_note_once(&key_path, schema_summary(key_node));
+            validate_schema_node(
+                compiled,
+                definitions,
+                key_node,
+                &entry.key,
+                &mut key_path,
+                issues,
+            );
+        }
+        record_schema_note_once(&value_path, schema_summary(body));
+        validate_schema_node(
+            compiled,
+            definitions,
+            body,
+            &entry.value,
+            &mut value_path,
+            issues,
+        );
+        if issues.len() > previous_issues {
+            return false;
+        }
+        if let Some(slot) = used.get_mut(index) {
+            *slot = true;
+        }
+        count += 1;
+        // Visit each subset in entry order, never its equivalent permutations.
+        next_index = index + 1;
+    }
 }
 
 /// Validate a no-memberkey map `grpent` as a nested group entry.
@@ -6862,6 +7204,299 @@ one-pq-private-key //= (-50 => bstr .size 32)
         let issues = validate_schema_bytes("map_group_socket_entry.cddl", schema, &cbor);
 
         assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
+    fn keyed_map_repetition() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => uint }",
+                &[
+                    0xB2, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                    16, 1, 0x61, b'x', 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => uint }",
+                &[0xA3, 0, 0xF5, 1, 1, 0x61, b'x', 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[
+                    0xB2, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                    16, 1, 0x61, b'x', 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => bool }",
+                &[0xA3, 0, 0xF5, 1, 1, 0x61, b'x', 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => uint }",
+                &[0xA3, 0, 0xF5, 1, 1, 0x61, b'x', 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[
+                    0xB0, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[0xA2, 0, 0xF5, 1, 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[0xA2, 0, 0xF5, 1, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, uint => uint }",
+                &[0xA2, 0, 1, 1, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, uint => uint }",
+                &[0xA2, 0, 1, 1, 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[
+                    0xB0, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[
+                    0xAF, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[0xA3, 0, 0xF5, 1, 1, 2, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[0xA2, 0, 0xF5, 1, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, * tstr => bool, 0 => bool }",
+                &[
+                    0xAF, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, * tstr => bool, 0 => bool }",
+                &[
+                    0xAF, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 1,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, * uint => uint, 0 => bool }",
+                &[0xA2, 0, 0xF5, 1, 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, + tstr => bool, 0 => bool }",
+                &[0xA1, 0, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, + tstr => bool, 0 => bool }",
+                &[0xA2, 0, 0xF5, 0x61, b'a', 0xF5],
+                true,
+            ),
+            (b"root = { * uint => any }", &[0xA0], true),
+            (b"root = { * uint => any }", &[0xA1, 0x01, 0xF6], true),
+            (
+                b"root = { * uint => any }",
+                &[0xA2, 0x01, 0xF6, 0x02, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => any }",
+                &[0xA1, 0x61, b'a', 0x01],
+                false,
+            ),
+            (
+                b"root = { * uint => bool }",
+                &[0xA2, 0x01, 0xF5, 0x02, 0x01],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => uint }",
+                &[
+                    0xAF, 0x00, 0x01, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => uint }",
+                &[
+                    0xA9, 0x00, 0x01, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool }",
+                &[
+                    0xA8, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5, 0x06, 0xF5,
+                    0x07, 0xF5, 0x08, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA3, 0x00, 0xF5, 0x01, 0x01, 0x02, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA2, 0x00, 0xF5, 0x01, 0xF5],
+                true,
+            ),
+            (
+                b"root = { + uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA2, 0x00, 0xF5, 0x01, 0x01],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA2, 0x00, 0xF5, 0x02, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, * tstr => bool }",
+                &[0xA2, 0x00, 0xF5, 0x61, b'a', 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => bool }",
+                &[0xA2, 0x00, 0xF5, 0x01, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, 0 => bool }",
+                &[0xA1, 0x00, 0xF5],
+                false,
+            ),
+            (b"root = { + uint => bool }", &[0xA0], false),
+            (
+                b"root = { + uint => bool }",
+                &[0xA2, 0x01, 0xF5, 0x02, 0xF4],
+                true,
+            ),
+            (
+                b"root = { * (1..2) => bool }",
+                &[0xA2, 0x01, 0xF5, 0x02, 0xF4],
+                true,
+            ),
+            (b"root = { * (1..2) => bool }", &[0xA1, 0x03, 0xF5], false),
+            (
+                b"root = { * uint => bool, 1 => uint }",
+                &[0xA1, 0x01, 0x01],
+                true,
+            ),
+        ];
+        for (schema, cbor, valid) in cases {
+            let issues = validate_schema_bytes("keyed_map_repetition.cddl", schema, cbor);
+            assert!(
+                issues.iter().all(|issue| !issue.inconclusive),
+                "{schema:?} {cbor:?}: {issues:#?}"
+            );
+            assert_eq!(
+                issues.is_empty(),
+                *valid,
+                "{schema:?} {cbor:?}: {issues:#?}"
+            );
+        }
     }
 
     #[test]
