@@ -2118,6 +2118,42 @@ mod tests {
     }
 
     #[test]
+    fn doc_lint_hyphenated_generic_parameters() {
+        for (description, expected_missing) in [
+            ("The `proof-type` parameter.", false),
+            ("The proof-type parameter.", false),
+            ("The `other-type` parameter.", true),
+            ("No parameter is described.", true),
+            ("The `proof-type-extra` parameter.", true),
+            ("The `other-proof-type` parameter.", true),
+            ("The `proof-type.extra` parameter.", true),
+            ("The `proof-type` parameter and `proof`.", false),
+        ] {
+            let source =
+                format!(";! ### proof\n;! {description}\nproof<proof-type> = proof-type\n");
+            let path = write_temp_file("hyphenated_generic.cddl", &source);
+            let compiled = check_file(&path).expect("compile fixture");
+            let report = cbork_cddl_compiler::check_doc_semantics(
+                &source,
+                &path,
+                &compiled.user_nodes,
+                &cbork_cddl_compiler::scan_doc_blocks(&source),
+                &cbork_cddl_compiler::DocSemanticsConfig::default(),
+            );
+            let missing = report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E033" && d.message.contains("`proof-type`"));
+            assert_eq!(
+                missing, expected_missing,
+                "{description}: {:?}",
+                report.diagnostics
+            );
+            let _unused = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
     fn cli_doc_lint_positive_exported_definition_with_h3_passes() {
         let (code, output) = run_doc_lint_cli(
             "cddl/vectors/project/positive/doc_lint/doc_exported_definition_with_h3.cddl",
