@@ -58,6 +58,75 @@ thread_local! {
     static CURRENT_EMBEDDED_CBOR_HINTS: RefCell<Vec<EmbeddedCborHint>> = const { RefCell::new(Vec::new()) };
     static CURRENT_SERIALIZATION_FLOOR: RefCell<Option<u8>> =
         const { RefCell::new(None) };
+    static MAP_REPLAYS: RefCell<Vec<MapReplay>> = const { RefCell::new(Vec::new()) };
+    static MAP_REPLAY_BUDGET: RefCell<(usize, bool)> = const { RefCell::new((0, false)) };
+}
+
+/// Maximum map attempts across an entire document, including nested maps.
+const MAP_REPLAY_LIMIT: usize = 16_384;
+
+/// Charge one map attempt, recording exhaustion for the document result.
+fn charge_map_replay() -> bool {
+    MAP_REPLAY_BUDGET.with_borrow_mut(|budget| {
+        if budget.0 == 0 {
+            budget.1 = true;
+            false
+        } else {
+            budget.0 -= 1;
+            true
+        }
+    })
+}
+
+/// Decisions made while replaying one map's alternatives.
+#[derive(Default)]
+struct MapReplay {
+    /// Selected alternative and number of alternatives at each decision.
+    choices: Vec<(usize, usize)>,
+    /// Next decision visited in the current replay.
+    cursor: usize,
+}
+
+/// Select the alternative for the current replay.
+fn map_choice(count: usize) -> usize {
+    MAP_REPLAYS.with_borrow_mut(|stack| {
+        let Some(replay) = stack.last_mut() else {
+            return 0;
+        };
+        let cursor = replay.cursor;
+        replay.cursor += 1;
+        let choice = if cursor == replay.choices.len() {
+            replay.choices.push((0, count));
+            replay.choices.last_mut()
+        } else {
+            replay.choices.get_mut(cursor)
+        };
+        if let Some(choice) = choice {
+            choice.1 = count;
+            choice.0
+        } else {
+            0
+        }
+    })
+}
+
+/// Advance the deepest remaining decision for another attempt.
+fn advance_map_replay() -> bool {
+    MAP_REPLAYS.with_borrow_mut(|stack| {
+        let Some(replay) = stack.last_mut() else {
+            return false;
+        };
+        replay.choices.truncate(replay.cursor);
+        while let Some((choice, count)) = replay.choices.last_mut() {
+            if *choice + 1 < *count {
+                *choice += 1;
+                replay.cursor = 0;
+                return true;
+            }
+            replay.choices.pop();
+        }
+        false
+    })
 }
 
 /// Schema annotation captured during validation for later rendering.
@@ -283,6 +352,20 @@ pub fn exec(
         return true;
     }
 
+    if issues.iter().any(|issue| issue.inconclusive) {
+        print_validation_failure(
+            schema_path,
+            &input_path,
+            &document,
+            &schema_notes,
+            &embedded_hints,
+            &issues,
+            &validation_warnings,
+            force_no_color,
+        );
+        return false;
+    }
+
     if fails {
         if detailed {
             print_validation_failure(
@@ -395,6 +478,8 @@ struct ValidationIssue {
     found: String,
     /// Optional extra context.
     message: Option<String>,
+    /// Whether validation stopped without establishing a mismatch.
+    inconclusive: bool,
 }
 
 impl ValidationIssue {
@@ -410,6 +495,7 @@ impl ValidationIssue {
             expected: expected.into(),
             found: found.into(),
             message: message.into(),
+            inconclusive: false,
         }
     }
 }
@@ -458,6 +544,39 @@ impl std::fmt::Display for NumericValue {
 
 /// Validate the whole parsed document against the root schema rule.
 fn validate_document(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    root_name: &str,
+    document: &Document,
+) -> Vec<ValidationIssue> {
+    validate_document_with_map_limit(compiled, definitions, root_name, document, MAP_REPLAY_LIMIT)
+}
+
+/// Validate with a shared limit on map replay attempts.
+fn validate_document_with_map_limit(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    root_name: &str,
+    document: &Document,
+    limit: usize,
+) -> Vec<ValidationIssue> {
+    MAP_REPLAY_BUDGET.with_borrow_mut(|budget| *budget = (limit, false));
+    let issues = validate_document_inner(compiled, definitions, root_name, document);
+    if MAP_REPLAY_BUDGET.with_borrow(|budget| budget.1) {
+        let mut issue = ValidationIssue::new(
+            Vec::new(),
+            "validation within the map replay limit",
+            "map replay limit exhausted",
+            Some("validation inconclusive: map replay resource limit exhausted".to_owned()),
+        );
+        issue.inconclusive = true;
+        return vec![issue];
+    }
+    issues
+}
+
+/// Traverse the document using the current validation budget.
+fn validate_document_inner(
     compiled: &CompiledCDDL,
     definitions: &HashMap<String, &WrappedNode>,
     root_name: &str,
@@ -1631,25 +1750,37 @@ fn validate_map_group(
 
     let mut branch_issues = Vec::new();
     for grpchoice in group_children(group, "grpchoice") {
-        let mut used = vec![false; entries.len()];
-        let mut local_issues = Vec::new();
-        let warning_len = validation_warning_count();
-        let note_len = schema_note_count();
-        if validate_grpchoice_map(
-            compiled,
-            definitions,
-            grpchoice,
-            entries,
-            &mut used,
-            path,
-            &mut local_issues,
-            true,
-        ) {
-            return;
+        MAP_REPLAYS.with_borrow_mut(|stack| stack.push(MapReplay::default()));
+        while charge_map_replay() {
+            let mut used = vec![false; entries.len()];
+            let mut local_issues = Vec::new();
+            let warning_len = validation_warning_count();
+            let note_len = schema_note_count();
+            if validate_grpchoice_map(
+                compiled,
+                definitions,
+                grpchoice,
+                entries,
+                &mut used,
+                path,
+                &mut local_issues,
+                true,
+            ) {
+                MAP_REPLAYS.with_borrow_mut(|stack| {
+                    stack.pop();
+                });
+                return;
+            }
+            truncate_validation_warnings(warning_len);
+            truncate_current_schema_notes(note_len);
+            branch_issues.push(local_issues);
+            if !advance_map_replay() {
+                break;
+            }
         }
-        truncate_validation_warnings(warning_len);
-        truncate_current_schema_notes(note_len);
-        branch_issues.push(local_issues);
+        MAP_REPLAYS.with_borrow_mut(|stack| {
+            stack.pop();
+        });
     }
 
     issues.push(ValidationIssue::new(
@@ -5153,6 +5284,10 @@ fn validate_grpchoice_map(
             return false;
         };
 
+        if occur == "?" && map_choice(2) == 1 {
+            continue;
+        }
+
         let mut key_path = path.to_owned();
         key_path.push(PathStep::MapKey(entry_index));
         let mut value_path = path.to_owned();
@@ -5208,29 +5343,39 @@ fn validate_nested_map_group_entry(
 ) -> bool {
     match occur {
         "?" => {
-            let _ = try_validate_map_group_body(
-                compiled,
-                definitions,
-                body,
-                entries,
-                used,
-                path,
-                issues,
-            );
+            if map_choice(2) == 0 {
+                let _ = try_validate_map_group_body(
+                    compiled,
+                    definitions,
+                    body,
+                    entries,
+                    used,
+                    path,
+                    issues,
+                );
+            }
             true
         },
         "+" | "*" => {
             let mut count = 0usize;
-            while try_validate_map_group_body(
-                compiled,
-                definitions,
-                body,
-                entries,
-                used,
-                path,
-                issues,
-            ) {
-                count = count.saturating_add(1);
+            while occur == "+" && count == 0 || map_choice(2) == 0 {
+                match try_validate_map_group_body(
+                    compiled,
+                    definitions,
+                    body,
+                    entries,
+                    used,
+                    path,
+                    issues,
+                ) {
+                    Some(progress) => {
+                        count = count.saturating_add(1);
+                        if !progress {
+                            break;
+                        }
+                    },
+                    None => break,
+                }
             }
 
             if occur == "+" && count == 0 {
@@ -5246,8 +5391,7 @@ fn validate_nested_map_group_entry(
             true
         },
         _ => {
-            if try_validate_map_group_body(compiled, definitions, body, entries, used, path, issues)
-            {
+            if validate_map_group_body(compiled, definitions, body, entries, used, path, issues) {
                 true
             } else {
                 issues.push(ValidationIssue::new(
@@ -5271,23 +5415,21 @@ fn try_validate_map_group_body(
     used: &mut [bool],
     path: &[PathStep],
     issues: &mut Vec<ValidationIssue>,
-) -> bool {
+) -> Option<bool> {
     let used_before = used.to_vec();
     let issue_len = issues.len();
     let warning_len = validation_warning_count();
     let note_len = schema_note_count();
 
-    if validate_map_group_body(compiled, definitions, body, entries, used, path, issues)
-        && used != used_before.as_slice()
-    {
-        return true;
+    if validate_map_group_body(compiled, definitions, body, entries, used, path, issues) {
+        return Some(used != used_before.as_slice());
     }
 
     used.copy_from_slice(&used_before);
     issues.truncate(issue_len);
     truncate_validation_warnings(warning_len);
     truncate_current_schema_notes(note_len);
-    false
+    None
 }
 
 /// Validate a schema node that appears where CDDL expects a map group entry.
@@ -5547,7 +5689,12 @@ fn validate_map_group_node(
     issues: &mut Vec<ValidationIssue>,
 ) -> bool {
     let mut branch_issues = Vec::new();
-    for grpchoice in group_children(group, "grpchoice") {
+    let choices = group_children(group, "grpchoice");
+    let selected = map_choice(choices.len());
+    for (index, grpchoice) in choices.into_iter().enumerate() {
+        if index != selected {
+            continue;
+        }
         let mut local_used = used.to_vec();
         let mut local_issues = Vec::new();
         let warning_len = validation_warning_count();
@@ -5561,8 +5708,7 @@ fn validate_map_group_node(
             path,
             &mut local_issues,
             false,
-        ) && local_used != *used
-        {
+        ) {
             used.copy_from_slice(&local_used);
             return true;
         }
@@ -5589,10 +5735,13 @@ fn validate_map_type_choice(
 ) -> bool {
     let mut saw_branch = false;
     let mut branch_issues = Vec::new();
-    for child in children {
-        if let WrappedNode::Syntax { rule, .. } = child
-            && rule == "type1"
-        {
+    let branches: Vec<_> = children
+        .iter()
+        .filter(|child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "type1"))
+        .collect();
+    let selected = map_choice(branches.len());
+    for (index, child) in branches.into_iter().enumerate() {
+        if index == selected {
             saw_branch = true;
             let mut local_used = used.to_vec();
             let mut local_issues = Vec::new();
@@ -5606,8 +5755,7 @@ fn validate_map_type_choice(
                 &mut local_used,
                 path,
                 &mut local_issues,
-            ) && local_used != *used
-            {
+            ) {
                 used.copy_from_slice(&local_used);
                 return true;
             }
@@ -5718,7 +5866,11 @@ fn validate_named_map_group(
     let plugs = resolution.plugs_for(name);
     if !plugs.is_empty() {
         let mut branch_issues = Vec::new();
-        for plug in plugs {
+        let selected = map_choice(plugs.len());
+        for (index, plug) in plugs.iter().enumerate() {
+            if index != selected {
+                continue;
+            }
             let mut local_used = used.to_vec();
             let mut local_issues = Vec::new();
             let warning_len = validation_warning_count();
@@ -5731,8 +5883,7 @@ fn validate_named_map_group(
                 &mut local_used,
                 path,
                 &mut local_issues,
-            ) && local_used != *used
-            {
+            ) {
                 used.copy_from_slice(&local_used);
                 return true;
             }
@@ -6914,6 +7065,165 @@ ml-dsa-65 = -49
                 .any(|issue| issue.message.as_deref() == Some("undefined rule reference")),
             "{issues:#?}"
         );
+    }
+
+    #[test]
+    fn optional_bare_map_group_members() {
+        use std::fmt::Write as _;
+        let optional = b"root = { costs, ? salt: uint }\ncosts = ( ? v: uint, ? m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA0][..], true),
+            (&[0xA1, 0x61, b'v', 0x01][..], true),
+            (&[0xA1, 0x64, b's', b'a', b'l', b't', 0x01][..], true),
+            (&[0xA1, 0x61, b'v', 0xF5][..], false),
+            (&[0xA1, 0x61, b'x', 0x01][..], false),
+        ] {
+            let issues = validate_schema_bytes("optional_group.cddl", optional, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let alternatives = b"root = { costs }\ncosts = ( ? v: uint // m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA0][..], true),
+            (&[0xA1, 0x61, b'v', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0xF5][..], false),
+            (&[0xA1, 0x61, b'x', 0x01][..], false),
+        ] {
+            let issues = validate_schema_bytes("alternative_group.cddl", alternatives, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let sibling = b"root = { costs, m: uint }\ncosts = ( ? v: uint // m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA1, 0x61, b'm', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0xF5][..], false),
+            (&[0xA2, 0x61, b'm', 0x01, 0x61, b'x', 0x01][..], false),
+        ] {
+            let issues = validate_schema_bytes("sibling_group.cddl", sibling, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let optional_sibling = b"root = { costs, m: uint }\ncosts = ( ? m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA1, 0x61, b'm', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0xF5][..], false),
+            (&[0xA2, 0x61, b'm', 0x01, 0x61, b'x', 0x01][..], false),
+            (&[0xA0][..], false),
+        ] {
+            let issues = validate_schema_bytes("optional_sibling.cddl", optional_sibling, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+        let optional_consume = b"root = { costs }\ncosts = ( ? m: uint )\n";
+        let issues = validate_schema_bytes("optional_consume.cddl", optional_consume, &[
+            0xA1, 0x61, b'm', 0x01,
+        ]);
+        assert!(issues.is_empty(), "{issues:#?}");
+
+        for (occurrence, sibling_required, bytes, valid) in [
+            ("?", true, &[0xA1, 0x61, b'm', 1][..], true),
+            ("?", false, &[0xA1, 0x61, b'm', 1][..], true),
+            ("?", true, &[0xA1, 0x61, b'm', 0xF5][..], false),
+            ("?", true, &[0xA2, 0x61, b'm', 1, 0x61, b'x', 1][..], false),
+            ("?", true, &[0xA0][..], false),
+            ("", true, &[0xA1, 0x61, b'm', 1][..], false),
+            ("*", true, &[0xA1, 0x61, b'm', 1][..], true),
+            ("+", true, &[0xA1, 0x61, b'm', 1][..], false),
+        ] {
+            let sibling = if sibling_required { ", m: uint" } else { "" };
+            let schema = format!(
+                "root = {{ costs{sibling} }}\ncosts = ( {occurrence} inner )\ninner = ( m: uint )\n"
+            );
+            let issues = validate_schema_bytes("nested_occurrence.cddl", schema.as_bytes(), bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "{schema} {bytes:02x?}: {issues:#?}"
+            );
+        }
+
+        for (occurrence, sibling, bytes, valid) in [
+            ("+", "", &[0xA0][..], true),
+            ("+", "", &[0xA1, 0x61, b'm', 1][..], true),
+            ("+", ", m: uint", &[0xA1, 0x61, b'm', 1][..], true),
+            ("+", "", &[0xA1, 0x61, b'm', 0xF5][..], false),
+            ("+", "", &[0xA1, 0x61, b'x', 1][..], false),
+            ("*", "", &[0xA0][..], true),
+            ("?", "", &[0xA0][..], true),
+        ] {
+            let schema = format!(
+                "root = {{ costs{sibling} }}\ncosts = ( {occurrence} inner )\ninner = ( ? m: uint )\n"
+            );
+            let issues = validate_schema_bytes("nullable_repeat.cddl", schema.as_bytes(), bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "{schema} {bytes:02x?}: {issues:#?}"
+            );
+        }
+
+        let required = b"root = { costs }\ncosts = ( v: uint, ? m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA0][..], false),
+            (&[0xA1, 0x61, b'm', 0x01][..], false),
+            (&[0xA1, 0x61, b'v', 0x01][..], true),
+        ] {
+            let issues = validate_schema_bytes("required_group.cddl", required, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let mut schema = String::from("root = { ");
+        for i in 0..13 {
+            write!(schema, "g{i}, ").unwrap();
+        }
+        for i in 0..13 {
+            write!(schema, "x{i}: uint, ").unwrap();
+        }
+        schema.push_str("}\n");
+        for i in 0..13 {
+            writeln!(schema, "g{i} = ( x{i}: uint // ? y{i}: uint )").unwrap();
+        }
+        let mut bytes = vec![0xAD];
+        for i in 0..13 {
+            let key = format!("x{i}");
+            bytes.push(0x60 + u8::try_from(key.len()).unwrap());
+            bytes.extend_from_slice(key.as_bytes());
+            bytes.push(1);
+        }
+        let issues = validate_schema_bytes("replay_boundary.cddl", schema.as_bytes(), &bytes);
+        assert!(issues.is_empty(), "{issues:#?}");
+        let mut wrong = bytes.clone();
+        *wrong.last_mut().unwrap() = 0xF5;
+        let issues = validate_schema_bytes("replay_wrong.cddl", schema.as_bytes(), &wrong);
+        assert_ne!(issues, Vec::<super::ValidationIssue>::new());
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| issue.found.contains("limit exhausted"))
+        );
+
+        let mut extra = bytes.clone();
+        extra[0] = 0xAE;
+        extra.extend_from_slice(&[0x61, b'z', 1]);
+        let issues = validate_schema_bytes("replay_extra.cddl", schema.as_bytes(), &extra);
+        assert_ne!(issues, Vec::<super::ValidationIssue>::new());
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| issue.found.contains("limit exhausted"))
+        );
+
+        let nested_schema = write_temp_file("nested_budget.cddl", b"root = { a: { b: uint } }\n");
+        let compiled = CompiledCDDL::compile(&nested_schema, None::<&Path>).unwrap();
+        let definitions = collect_definitions(&compiled.complete_nodes);
+        let document = Document::parse(&[0xA1, 0x61, b'a', 0xA1, 0x61, b'b', 1]).unwrap();
+        let issues =
+            super::validate_document_with_map_limit(&compiled, &definitions, "root", &document, 1);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].found, "map replay limit exhausted");
+        let issues =
+            super::validate_document_with_map_limit(&compiled, &definitions, "root", &document, 2);
+        assert!(issues.is_empty(), "{issues:#?}");
     }
 
     #[test]
