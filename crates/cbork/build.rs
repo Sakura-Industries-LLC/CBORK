@@ -71,7 +71,8 @@ fn generate_agent_skills_manifest() -> io::Result<()> {
 
     for bundle in &bundles {
         for (rel, _) in &bundle.files {
-            println!("cargo:rerun-if-changed={}/{}", assets_root.display(), rel);
+            let path = assets_root.join(&bundle.id).join(rel);
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     }
 

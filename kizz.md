@@ -10,6 +10,7 @@ Run these commands from the repository root on x86-64 Linux with Kizz 0.0.1 or l
 | `kizz build fix` | Apply available Rust and Markdown fixes. |
 | `kizz build fix+ci` | Apply available fixes and run the remaining CI checks. |
 | `kizz run fix-ci` | Run `kizz build fix+ci` in the development environment. |
+| `kizz run why` | Show why each command in the most recent development build ran or was cached. |
 
 Use `kizz build ci+release` to run the host checks and compile the release matrix in one build.
 
@@ -19,10 +20,9 @@ Both `ci` and `fix` use nightly rustfmt for the workspace's formatting options.
 
 ## Fix and check in the development environment
 
-`kizz run fix-ci` requires Kizz 0.0.2 or later.
-The launcher runs without tracing or caching so the nested Kizz build can trace its own commands.
-It runs directly when `SAKURA_DEV_WORKSPACE=1`.
-Otherwise, it uses Podman to run the build in `sakura-dev-tools:latest` with the repository mounted at `/repo`.
+Both launchers require Kizz 0.0.2 or later and run without tracing or caching.
+They run directly when `SAKURA_DEV_WORKSPACE=1`.
+Otherwise, Podman runs the command in `sakura-dev-tools:latest` with the repository mounted at `/repo`.
 The repository bind mount exposes the host's Git-ignored `.cache/kizz/container` as `/repo/.cache/kizz/container`.
 Container builds use that directory and a stable hostname so later runs can reuse the cache.
 Direct builds use the `fix-ci` subdirectory of the caller's Kizz cache to give the nested build its own lock.
@@ -30,9 +30,20 @@ Set `CONTAINER_RUNTIME` or `DEVTOOLS_IMAGE` to override those defaults.
 The launcher reads these settings from the environment and falls back to the repository's `.env` file.
 
 ```starlark name=fix-ci cache=never
-load("scripts/kizz/container.star", "fix_ci")
+load("scripts/kizz/container.star", "run_dev_kizz")
 
-fix_ci()
+run_dev_kizz("build", "fix+ci")
+```
+
+## Explain the most recent development build
+
+`kizz run why` reads the same cache as `kizz run fix-ci`.
+Use `kizz run why -- --cached=false` to show only tasks that ran a command.
+
+```starlark name=why cache=never
+load("scripts/kizz/container.star", "run_dev_kizz")
+
+run_dev_kizz("why", task.args)
 ```
 
 ## Rust formatting
@@ -54,9 +65,9 @@ load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
 
 options = ["--workspace", "--all-targets", "--locked", "--target-dir", TARGET_DIR]
 if "fix" in task.selected:
-    cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", options, always = True)
+    cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", options)
     cargo("+nightly", "fmt", "--all")
-cargo("clippy", options, "--", "-D", "warnings", always = True)
+cargo("clippy", options, "--", "-D", "warnings")
 ```
 
 ## Markdown
@@ -87,10 +98,12 @@ cargo("deny", "--locked", "check", "licenses", "bans", ignore = ["/etc/hosts"])
 
 ## Rust tests
 
+Nextest uses a separate target directory so its test build cannot replace the CLI executable used by the smoke checks.
+
 ```starlark ci name=rust-tests
 load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
 
-cargo("nextest", "run", "--workspace", "--release", "--locked", "--target-dir", TARGET_DIR, always = True)
+cargo("nextest", "run", "--workspace", "--release", "--locked", "--target-dir", TARGET_DIR + "/tests")
 ```
 
 ## Native CLI

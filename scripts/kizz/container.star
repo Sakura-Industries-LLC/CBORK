@@ -1,11 +1,11 @@
 load("common.star", "command")
 
-def fix_ci():
+def run_dev_kizz(*args):
     settings = env.read(".env") if fs.exists(".env") else {}
     if env.caller("SAKURA_DEV_WORKSPACE", settings.get("SAKURA_DEV_WORKSPACE")) == "1":
         env.inherit("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS")
         command(
-            "kizz", "build", "fix+ci",
+            "kizz", args,
             env = {"KIZZ_CACHE_DIR": nested_cache_dir()}, untraced = True,
         )
         return
@@ -20,7 +20,7 @@ def fix_ci():
         runtime, "run", "--rm", "--hostname", "cbork-kizz",
         "-v", task.dir + ":/repo:rw", "-w", "/repo",
         "-e", "KIZZ_CACHE_DIR=/repo/.cache/kizz/container",
-        image, "kizz", "build", "fix+ci", untraced = True,
+        image, "kizz", args, untraced = True,
     )
 
 def nested_cache_dir():

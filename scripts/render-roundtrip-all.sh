@@ -9,6 +9,7 @@ BIN=${CBORK_BIN:-"$ROOT/target/release/cbork"}
 mapfile -d '' schemas < <(
     find "$ROOT" \
         -path "$ROOT/.git" -prune -o \
+        -path "$ROOT/.cache/kizz" -prune -o \
         -path "$ROOT/target" -prune -o \
         -path "$ROOT/tmp" -prune -o \
         -path "$ROOT/test" -prune -o \

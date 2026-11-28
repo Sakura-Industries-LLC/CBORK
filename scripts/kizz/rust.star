@@ -13,7 +13,14 @@ def cargo_ignores(cwd):
         "/**/{.cargo-lock,.cargo-artifact-lock,.cargo-build-lock}",
         "/**/{.fingerprint,incremental}",
         "/**/{.fingerprint,incremental}/**",
+        "/**/build/*/*/{fingerprint,run}",
+        "/**/build/*/*/{fingerprint,run}/**",
+        "/**/build/*/*/out/build_script_build",
+        "/**/build/*/*/out/build_script_build.exe",
+        "/**/build/*/*/out/*.d",
     ]]
+    # Cargo subcommands such as cargo-deny also run metadata in Cargo's default target directory.
+    patterns.append(cwd + "/target/.rustc_info.json")
 
     cargo_home = env.caller("CARGO_HOME")
     if cargo_home and not cargo_home.startswith("/"):
@@ -33,17 +40,16 @@ def cargo_ignores(cwd):
     return patterns
 
 def build_native():
-    cargo("build", "--release", "--locked", "-p", "cbork", "--target-dir", TARGET_DIR, always = True)
+    cargo("build", "--release", "--locked", "-p", "cbork", "--target-dir", TARGET_DIR)
 
 def build_release(target, subcommand, variables = {}):
     build_env = {"RUSTFLAGS": "--cap-lints=warn"}
     build_env.update(variables)
-    # Let Cargo check its own fingerprints, including when it only stats source files.
     cargo(
         subcommand,
         "--release", "--locked", "-p", "cbork",
         "--target", target, "--target-dir", TARGET_DIR,
-        cwd = task.dir.rsplit("/", 2)[0], variables = build_env, always = True,
+        cwd = task.dir.rsplit("/", 2)[0], variables = build_env,
     )
 
 def build_with_zig(target, variables = {}):
