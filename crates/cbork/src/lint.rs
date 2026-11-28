@@ -440,6 +440,40 @@ fn print_path_line(result: &LintFileResult) {
     );
 }
 
+/// MD001 sees one synthetic document, but definition headings must start
+/// at level three regardless of the preceding block's heading level.
+fn protected_definition_heading_lines(
+    source: &str,
+    synthetic: &cbork_cddl_compiler::SyntheticMarkdown,
+) -> Vec<usize> {
+    let scan = scan_doc_blocks(source);
+    let protected: Vec<_> = scan
+        .iter()
+        .filter_map(|(block, binding)| {
+            let line = block
+                .lines
+                .iter()
+                .find(|line| !line.text.trim().is_empty())?;
+            (binding.definition_line.is_some() && line.text.trim_start().starts_with("### "))
+                .then_some(line.line)
+        })
+        .collect();
+    synthetic
+        .lines
+        .iter()
+        .filter_map(|line| {
+            match line.kind {
+                cbork_cddl_compiler::SyntheticLineKind::DocLine { source_line, .. }
+                    if protected.contains(&source_line) =>
+                {
+                    Some(line.output_line)
+                },
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Run the `--doc` documentation linting pass against the compiled
 /// source. Returns the diagnostics emitted by step 6 (transform
 /// safety), step 7 (rumdl integration mapped back through step 8),
@@ -497,9 +531,18 @@ fn run_doc_lint(
         };
 
     if opts.doc.apply_fixes {
+        let protected_lines = protected_definition_heading_lines(&source_text, &synthetic);
+        let fix_warnings: Vec<_> = rumdl_warnings
+            .iter()
+            .filter(|warning| {
+                warning.rule_name.as_deref() != Some("MD001")
+                    || !protected_lines.contains(&warning.line)
+            })
+            .cloned()
+            .collect();
         // Step 10: rumdl fix pass in memory.
         let fixed_synthetic =
-            match cbork_cddl_compiler::apply_rumdl_fixes(&synthetic, &rumdl_warnings) {
+            match cbork_cddl_compiler::apply_rumdl_fixes(&synthetic, &fix_warnings) {
                 Ok(fixed) => fixed,
                 Err(e) => {
                     diagnostics.push(Diagnostic {
@@ -560,12 +603,26 @@ fn run_doc_lint(
     let mapped = map_rumdl_diagnostics(rumdl_warnings, &synthetic, &source_text, source_path);
     diagnostics.extend(mapped.diagnostics);
 
-    // Step 9: run the semantic doc-lint pass. The "exported" set
-    // comes from the real `;@ CBORK: Export` directive model
-    // (compiled.exported_names) rather than the old extern declarations.
-    let scan = scan_doc_blocks(&source_text);
-    let semantics = check_doc_semantics(
+    diagnostics.extend(semantic_doc_diagnostics(
         &source_text,
+        source_path,
+        compiled,
+        opts,
+    ));
+
+    diagnostics
+}
+
+/// Collect semantic documentation diagnostics for the current source.
+fn semantic_doc_diagnostics(
+    source_text: &str,
+    source_path: &Path,
+    compiled: &CompiledCDDL,
+    opts: &LintRunOptions,
+) -> Vec<Diagnostic> {
+    let scan = scan_doc_blocks(source_text);
+    check_doc_semantics(
+        source_text,
         source_path,
         &compiled.user_nodes,
         &scan,
@@ -573,10 +630,8 @@ fn run_doc_lint(
             doc_internal: opts.doc.doc_internal,
             exported_names: compiled.exported_names.clone(),
         },
-    );
-    diagnostics.extend(semantics.diagnostics);
-
-    diagnostics
+    )
+    .diagnostics
 }
 
 /// Recompile the just-written fixed file and collect post-fix doc diagnostics.
@@ -2265,6 +2320,39 @@ mod tests {
     // tests only exercise the project-level .rumdl.toml which disables
     // all style rules; this test proves the reverse transform works
     // when rumdl actually performs heading-blank and MD023 fixes.
+
+    #[test]
+    fn doc_fix_preserves_definition_heading_levels() {
+        let dir = std::env::temp_dir().join(format!("cbork_doc_heading_{}", std::process::id()));
+        let _unused = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join(".rumdl.toml"), "[global]\nenable = [\"MD001\"]\n")
+            .expect("write config");
+        let path = dir.join("fixture.cddl");
+        std::fs::write(&path, ";! # Preamble\n\n;! ### Definition\nrule = 1\n")
+            .expect("write fixture");
+        let opts = LintRunOptions::from_flags_and_doc(0, DocLintOptions {
+            enable: true,
+            apply_fixes: true,
+            doc_internal: super::DocInternalPolicy::default(),
+        });
+        let compiled = check_file(&path).expect("compile fixture");
+        let first = super::run_doc_lint(&path, &compiled, &opts);
+        let fixed = std::fs::read_to_string(&path).expect("read fixed fixture");
+        assert!(fixed.contains(";! ### Definition"), "{fixed}");
+        assert!(!first.iter().any(|d| d.code == "E031"), "{first:?}");
+        let compiled = check_file(&path).expect("compile fixed fixture");
+        let second = super::run_doc_lint(&path, &compiled, &opts);
+        assert!(!second.iter().any(|d| d.code == "E031"), "{second:?}");
+        assert_eq!(fixed, std::fs::read_to_string(&path).expect("read again"));
+
+        std::fs::write(&path, ";! # Preamble\n\n;! ## Invalid\nrule = 1\n")
+            .expect("write invalid fixture");
+        let compiled = check_file(&path).expect("compile invalid fixture");
+        let invalid = super::run_doc_lint(&path, &compiled, &opts);
+        assert!(invalid.iter().any(|d| d.code == "E031"), "{invalid:?}");
+        let _unused = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn doc_fix_rewrite_policy_and_idempotence() {
