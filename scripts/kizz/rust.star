@@ -18,6 +18,7 @@ def cargo_ignores(cwd):
         "/**/build/*/*/out/build_script_build",
         "/**/build/*/*/out/build_script_build.exe",
         "/**/build/*/*/out/*.d",
+        "/**/build/*/*/out/*.rmeta",  # cspell:ignore rmeta
     ]]
     # Cargo subcommands such as cargo-deny also run metadata in Cargo's default target directory.
     patterns.append(cwd + "/target/.rustc_info.json")
