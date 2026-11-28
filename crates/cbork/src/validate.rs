@@ -6917,6 +6917,28 @@ ml-dsa-65 = -49
     }
 
     #[test]
+    fn deterministic_outer_tag_heads() {
+        let schema = b"root = any .dtrm #6.34500(any)\n";
+        for (bytes, valid) in [
+            (&[0xD9, 0x86, 0xC4, 0x01][..], true),
+            (&[0xDA, 0x00, 0x00, 0x86, 0xC4, 0x01][..], false),
+            (&[0xD9, 0x86, 0xC4, 0x18, 0x01][..], false),
+            (&[0xD9, 0x86, 0xC4, 0x02][..], true),
+        ] {
+            let issues = validate_schema_bytes("deterministic_outer_tag.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+        let ordinary = validate_schema_bytes("ordinary_tag.cddl", b"root = #6.34500(any)\n", &[
+            0xDA, 0x00, 0x00, 0x86, 0xC4, 0x01,
+        ]);
+        assert!(ordinary.is_empty(), "{ordinary:#?}");
+    }
+
+    #[test]
     fn validate_accepts_argon2id_style_hash_and_ordering_ctlops() {
         let schema = br"
 root = any .dtrm (tagged / untagged)
