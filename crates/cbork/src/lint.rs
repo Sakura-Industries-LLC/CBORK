@@ -601,7 +601,7 @@ fn fixed_cddl_written_diagnostic(source_path: &Path) -> Diagnostic {
     Diagnostic {
         code: "W035",
         level: DiagnosticLevel::Warning,
-        message: "--doc --fix wrote the fixed CDDL back to disk".to_owned(),
+        message: "--doc --fix wrote the fixed CDDL back to disk; this warning causes failure with --fail-on-warnings".to_owned(),
         source_file: Some(source_path.to_path_buf()),
         span: None,
         previous_origin: None,
@@ -2241,6 +2241,46 @@ mod tests {
     // tests only exercise the project-level .rumdl.toml which disables
     // all style rules; this test proves the reverse transform works
     // when rumdl actually performs heading-blank and MD023 fixes.
+
+    #[test]
+    fn doc_fix_rewrite_policy_and_idempotence() {
+        let dir = std::env::temp_dir().join(format!("cbork_doc_fix_policy_{}", std::process::id()));
+        let _unused = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(
+            dir.join(".rumdl.toml"),
+            "[global]\ndisable = [\"MD001\", \"MD063\", \"MD013\", \"MD041\"]\n",
+        )
+        .expect("write config");
+        let path = dir.join("fixture.cddl");
+        std::fs::write(&path, ";! # Title\n;! Description\nrule = 1\n").expect("write fixture");
+        let opts = LintRunOptions::from_flags_and_doc(FLAG_FAIL_ON_WARNINGS, DocLintOptions {
+            enable: true,
+            apply_fixes: true,
+            doc_internal: super::DocInternalPolicy::default(),
+        });
+        let compiled = check_file(&path).expect("compile fixture");
+        let first = super::run_doc_lint(&path, &compiled, &opts);
+        let notice = first
+            .iter()
+            .find(|d| d.code == "W035")
+            .expect("rewrite notice");
+        assert!(
+            notice.message.contains("--fail-on-warnings"),
+            "rewrite policy: {}",
+            notice.message
+        );
+        let fixed = std::fs::read(&path).expect("read fixed fixture");
+        let compiled = check_file(&path).expect("compile fixed fixture");
+        let second = super::run_doc_lint(&path, &compiled, &opts);
+        assert!(!second.iter().any(|d| d.code == "W035"), "{second:?}");
+        assert_eq!(fixed, std::fs::read(&path).expect("read fixture again"));
+
+        std::fs::write(&path, ";! Missing title\nrule = 1\n").expect("write invalid fixture");
+        let result = lint_file(&path, &opts, FilePrintMode::SingleFile);
+        assert!(!result.ok, "unresolved documentation errors must fail");
+        let _unused = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cli_doc_lint_fix_writes_modified_cddl_to_disk() {
