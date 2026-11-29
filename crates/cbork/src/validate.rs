@@ -5098,20 +5098,7 @@ fn validate_array_group_splice(
                     )
                 })
         },
-        "type2" if text.trim_start().starts_with('{') => {
-            if matches!(items.get(item_index), Some(Value::Map(_))) {
-                return Ok(None);
-            }
-            validate_array_group_splice_type2(
-                compiled,
-                definitions,
-                children,
-                items,
-                item_index,
-                path,
-                issues,
-            )
-        },
+        "type2" if text.trim_start().starts_with('{') => Ok(None),
         "type2" => {
             children
                 .iter()
@@ -5256,34 +5243,6 @@ fn validate_array_group_splice_type(
         issues.extend(best);
     }
     Err(())
-}
-
-/// Validate a `type2` group as a splice into the containing array.
-fn validate_array_group_splice_type2(
-    compiled: &CompiledCDDL,
-    definitions: &HashMap<String, &WrappedNode>,
-    children: &[WrappedNode],
-    items: &[Value],
-    item_index: usize,
-    path: &[PathStep],
-    issues: &mut Vec<ValidationIssue>,
-) -> Result<Option<usize>, ()> {
-    let Some(group) = children
-        .iter()
-        .find(|child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "group"))
-    else {
-        return Ok(None);
-    };
-
-    validate_array_group_splice_group(
-        compiled,
-        definitions,
-        group,
-        items,
-        item_index,
-        path,
-        issues,
-    )
 }
 
 /// Validate a concrete group as a splice into the containing array.
@@ -8794,6 +8753,29 @@ MIN = 2
             &[0xA2, 0x61, b'a', 0x01, 0x61, b'b', 0x01][..],
         ] {
             let issues = validate_schema_bytes("mixed_map_choices.cddl", schema, cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
+    }
+
+    #[test]
+    fn validate_location_wrapper_rejects_non_map() {
+        let schema = b"root = [ priority: int, security: uint, loc: { + ( bstr => any ) } ]\n";
+        for cbor in [
+            &[0x83, 0x00, 0x01, 0xA1, 0x41, b'a', 0x01][..],
+            &[0x83, 0x00, 0x01, 0xA2, 0x41, b'a', 0x01, 0x41, b'b', 0xA0][..],
+        ] {
+            let issues = validate_schema_bytes("location_wrapper.cddl", schema, cbor);
+            assert!(issues.is_empty(), "{cbor:02x?}: {issues:#?}");
+        }
+        for cbor in [
+            &[0x83, 0x00, 0x01, 0x00][..],
+            &[0x83, 0x00, 0x01, 0x41, b'a'][..],
+            &[0x83, 0x00, 0x01, 0x80][..],
+            &[0x83, 0x00, 0x01, 0xF6][..],
+            &[0x83, 0x00, 0x01, 0xA0][..],
+            &[0x83, 0x00, 0x01, 0xA1, 0x61, b'a', 0x01][..],
+        ] {
+            let issues = validate_schema_bytes("location_wrapper.cddl", schema, cbor);
             assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
         }
     }
