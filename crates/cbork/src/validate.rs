@@ -8774,6 +8774,31 @@ MIN = 2
     }
 
     #[test]
+    fn validate_repeated_mixed_map_group_choices() {
+        let schema = b"root = { + ( a: uint // b: tstr ) }\n";
+        for cbor in [
+            &[0xA1, 0x61, b'a', 0x01][..],
+            &[0xA1, 0x61, b'b', 0x61, b'x'][..],
+            &[0xA2, 0x61, b'a', 0x01, 0x61, b'b', 0x61, b'x'][..],
+            &[0xA2, 0x61, b'b', 0x61, b'x', 0x61, b'a', 0x01][..],
+        ] {
+            let issues = validate_schema_bytes("mixed_map_choices.cddl", schema, cbor);
+            assert!(issues.is_empty(), "{cbor:02x?}: {issues:#?}");
+        }
+        for cbor in [
+            &[0xA0][..],
+            &[0xA1, 0x61, b'a', 0x61, b'x'][..],
+            &[0xA1, 0x61, b'b', 0x01][..],
+            &[0xA1, 0x61, b'c', 0x01][..],
+            &[0xA2, 0x61, b'a', 0x01, 0x61, b'c', 0x01][..],
+            &[0xA2, 0x61, b'a', 0x01, 0x61, b'b', 0x01][..],
+        ] {
+            let issues = validate_schema_bytes("mixed_map_choices.cddl", schema, cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
+    }
+
+    #[test]
     fn validate_splices_group_choice_into_array() {
         let schema = br"
 root = [ threshold: uint, keyset-3 / keyset-5 ]
