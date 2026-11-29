@@ -2148,9 +2148,9 @@ fn validate_ctlop_value(
             // validation has no feature selection context. If the LHS matched,
             // runtime validation has nothing else to check for these operators.
         },
-        ".x-enc" | ".x-hash" => {
-            // Plain `.x-enc` and `.x-hash` are annotations on the carrier bytes here.
-            // The LHS validation above already proved the value is acceptable
+        ".x-enc" | ".x-hash" | ".x-sign" => {
+            // These operators annotate the carrier bytes without validating their
+            // contents. The LHS validation above already proved the value is acceptable
             // as a byte string; checking the wrapped value requires algorithm/key
             // context that CDDL does not carry.
         },
@@ -8701,6 +8701,80 @@ ml-dsa-65 = -49
             0xDA, 0x00, 0x00, 0x86, 0xC4, 0x01,
         ]);
         assert!(ordinary.is_empty(), "{ordinary:#?}");
+    }
+
+    #[test]
+    fn opaque_x_sign_annotation() {
+        let schema = b"root = (bstr .size 2) .x-sign uint\n";
+        for (bytes, valid) in [
+            (&[0x42, 0x00, 0x01][..], true),
+            (&[0x42, 0xFE, 0xFF][..], true),
+            (&[0x41, 0x00][..], false),
+            (&[0x43, 0x00, 0x01, 0x02][..], false),
+            (&[0x62, b'a', b'b'][..], false),
+        ] {
+            let issues = validate_schema_bytes("opaque_sign.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_x_sign_within_parity() {
+        for (index, (schema, conflict)) in [
+            ("root = (bstr .x-sign uint) .within bstr\n", false),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-sign any)\n",
+                false,
+            ),
+            (
+                "root = (bstr .x-sign any) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-hash uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-hash uint) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-enc uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-enc uint) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-compressed uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-compressed uint) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            ("root = (bstr .x-sign uint) .within tstr\n", true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = write_temp_file(&format!("sign_within_{index}.cddl"), schema.as_bytes());
+            let compiled = CompiledCDDL::compile(&path, None::<&Path>).expect("schema compiles");
+            assert_eq!(
+                compiled
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "E030"),
+                *conflict,
+                "{schema}: {:#?}",
+                compiled.warnings
+            );
+        }
     }
 
     #[test]

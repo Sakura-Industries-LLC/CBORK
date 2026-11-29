@@ -76,6 +76,7 @@ ctlop_generic = ${
   | ".default"
   | ".x-enc"
   | ".x-hash"
+  | ".x-sign"
   | ".x-compressed"
   | ".x-brotli"
   | ".x-zstd"

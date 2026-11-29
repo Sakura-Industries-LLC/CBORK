@@ -103,6 +103,8 @@ pub(crate) enum ControlOp {
     /// `.x-hash` — unofficial annotation: the byte string holds the
     /// hash of the controller.  Narrows the carrier `bstr`.
     XHash,
+    /// `.x-sign` — opaque signature annotation narrowing its carrier.
+    XSign,
     /// `.x-compressed` — unofficial annotation: the byte string holds a
     /// compressed form of the controller, using an unspecified
     /// algorithm.  Narrows the carrier `bstr`.  This is the generic
@@ -150,6 +152,7 @@ impl ControlOp {
             Self::Le => ".le",
             Self::XEnc => ".x-enc",
             Self::XHash => ".x-hash",
+            Self::XSign => ".x-sign",
             Self::XCompressed => ".x-compressed",
             Self::XBrotli => ".x-brotli",
             Self::XZstd => ".x-zstd",
@@ -192,6 +195,7 @@ impl ControlOp {
             // plain `Bstr` / `Nil` instead of using the carrier.
             ".x-enc" | ".x-enc.abnf" | ".x-enc.abnfb" => Self::XEnc,
             ".x-hash" | ".x-hash.abnf" | ".x-hash.abnfb" => Self::XHash,
+            ".x-sign" => Self::XSign,
             ".x-compressed" | ".x-compressed.abnf" | ".x-compressed.abnfb" => Self::XCompressed,
             ".x-brotli" | ".x-brotli.abnf" | ".x-brotli.abnfb" => Self::XBrotli,
             ".x-zstd" | ".x-zstd.abnf" | ".x-zstd.abnfb" => Self::XZstd,
@@ -206,7 +210,7 @@ impl ControlOp {
     ///
     /// Operators such as `.cbor`, `.dtrm`, `.cborseq`, `.dtrmseq`, `.and`,
     /// `.within`, `.size`, `.bits`, `.gt`, `.ge`, `.lt`, `.le`, `.x-enc`,
-    /// `.x-hash`, the compression annotation family (`.x-compressed`,
+    /// `.x-hash`, `.x-sign`, the compression annotation family (`.x-compressed`,
     /// `.x-brotli`, `.x-zstd`, `.x-gzip`, `.x-deflate`) are narrower
     /// than the carrier and must be preserved; only operators that are
     /// syntactically important but semantically transparent may
@@ -231,6 +235,7 @@ impl ControlOp {
                 | Self::Le
                 | Self::XEnc
                 | Self::XHash
+                | Self::XSign
                 | Self::XCompressed
                 | Self::XBrotli
                 | Self::XZstd
@@ -246,8 +251,8 @@ impl ControlOp {
     /// covers numeric range refinements (`.gt`/`.ge`/`.lt`/`.le`),
     /// length refinements (`.size`), bit-layout refinements (`.bits`),
     /// CBOR encoding refinements (`.cbor`/`.cborseq` and the stricter
-    /// `.dtrm`/`.dtrmseq`), the unofficial encryption / hash
-    /// annotation wrappers (`.x-enc`/`.x-hash`), and the unofficial
+    /// `.dtrm`/`.dtrmseq`), the unofficial encryption / hash / signature
+    /// annotation wrappers (`.x-enc`/`.x-hash`/`.x-sign`), and the unofficial
     /// compression annotation wrappers (`.x-compressed`, `.x-brotli`,
     /// `.x-zstd`, `.x-gzip`, `.x-deflate`) — all of which always
     /// produce a `bstr` regardless of the controller.
@@ -273,6 +278,7 @@ impl ControlOp {
                 | Self::DtrmSeq
                 | Self::XEnc
                 | Self::XHash
+                | Self::XSign
                 | Self::XCompressed
                 | Self::XBrotli
                 | Self::XZstd
