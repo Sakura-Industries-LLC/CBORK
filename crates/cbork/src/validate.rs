@@ -605,7 +605,7 @@ fn validate_document_inner(
             vec![PathStep::DocItem(1)],
             "a single top-level CBOR item",
             format!("{} top-level items", document.items().len()),
-            Some("CBOR sequence validation is not yet implemented".to_owned()),
+            Some("extra top-level CBOR items after the first item".to_owned()),
         ));
         return issues;
     }
@@ -8248,19 +8248,37 @@ headers = ( protected: bstr .size 0, unprotected: {} )
     }
 
     #[test]
-    fn validate_non_sequence_root_rejects_top_level_sequence() {
-        let issues = validate_schema_bytes(
-            "non_sequence_root.cddl",
-            b"root = [ bstr .size 0, {} ]\n",
-            &[0x40, 0xA0],
+    fn validate_single_root_trailing_items_diagnostic() {
+        let schema = b"root = uint\n";
+        let issues = validate_schema_bytes("single_root.cddl", schema, &[0x01]);
+        assert!(issues.is_empty(), "{issues:#?}");
+        let issues = validate_schema_bytes("single_root.cddl", schema, &[0x40]);
+        assert!(
+            !issues.is_empty(),
+            "invalid single item unexpectedly passed"
         );
 
-        assert!(!issues.is_empty(), "top-level sequence unexpectedly passed");
+        for input in [&[0x01, 0x02][..], &[0x01, 0x02, 0x03][..]] {
+            let issues = validate_schema_bytes("single_root.cddl", schema, input);
+            assert_eq!(issues.len(), 1, "{issues:#?}");
+            assert_eq!(issues[0].expected, "a single top-level CBOR item");
+            assert_eq!(issues[0].found, format!("{} top-level items", input.len()));
+            assert_eq!(
+                issues[0].message.as_deref(),
+                Some("extra top-level CBOR items after the first item")
+            );
+        }
+
+        let sequence = b"root = any .cborseq [ uint, tstr ]\n";
+        let issues = validate_schema_bytes("sequence_root.cddl", sequence, &[0x01, 0x61, b'a']);
+        assert!(issues.is_empty(), "{issues:#?}");
+        let issues = validate_schema_bytes("sequence_root.cddl", sequence, &[0x01, 0x02]);
+        assert!(!issues.is_empty(), "invalid sequence unexpectedly passed");
+        let issues =
+            validate_schema_bytes("sequence_root.cddl", sequence, &[0x01, 0x61, b'a', 0x02]);
         assert!(
-            issues.iter().any(|issue| {
-                issue.message.as_deref() == Some("CBOR sequence validation is not yet implemented")
-            }),
-            "{issues:#?}"
+            !issues.is_empty(),
+            "sequence with extra item unexpectedly passed"
         );
     }
 
