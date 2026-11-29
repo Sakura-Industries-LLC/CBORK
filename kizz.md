@@ -80,7 +80,7 @@ They ignore Cargo's registry cache, global cache bookkeeping, and generated comp
 ```starlark ci fix name=clippy
 load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
 
-options = ["--workspace", "--all-targets", "--locked", "--target-dir", TARGET_DIR]
+options = ["--workspace", "--all-targets", "--locked", "--target-dir", "--release", TARGET_DIR]
 if "fix" in task.selected:
     # A bind-mounted Git worktree can point to metadata outside the container.
     cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", options)
