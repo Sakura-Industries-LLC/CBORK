@@ -999,7 +999,8 @@ pub fn validate_ctlop_semantics(
         | ".x-deflate.abnf"
         | ".x-deflate.abnfb" => validate_abnf_compression_family(lhs_family, rhs_family),
         ".x-enc" | ".x-hash" | ".x-sign" => validate_annotation_family(lhs_family, rhs_family),
-        ".x-compressed" | ".x-brotli" | ".x-zstd" | ".x-gzip" | ".x-deflate" => {
+        ".x-brotli" => family_matches(lhs_family, &[OperandFamily::Bytes]),
+        ".x-compressed" | ".x-zstd" | ".x-gzip" | ".x-deflate" => {
             validate_compression_family(lhs_family, rhs_family)
         },
         ".join" => validate_join_family(lhs_family, rhs_family),

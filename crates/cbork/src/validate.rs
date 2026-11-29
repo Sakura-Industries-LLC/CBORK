@@ -60,10 +60,40 @@ thread_local! {
         const { RefCell::new(None) };
     static MAP_REPLAYS: RefCell<Vec<MapReplay>> = const { RefCell::new(Vec::new()) };
     static MAP_REPLAY_BUDGET: RefCell<(usize, bool)> = const { RefCell::new((0, false)) };
+    static BROTLI_BUDGET: RefCell<BrotliBudget> = RefCell::new(BrotliBudget::default());
 }
 
 /// Maximum map attempts across an entire document, including nested maps.
 const MAP_REPLAY_LIMIT: usize = 16_384;
+
+/// Shared Brotli accounting for the entire outer validation.
+struct BrotliBudget {
+    /// Remaining compressed input, output and decoder calls.
+    input: usize,
+    /// Remaining decompressed bytes.
+    output: usize,
+    /// Remaining decoder calls.
+    steps: usize,
+    /// Active nested decoders and maximum depth.
+    depth: usize,
+    /// Maximum active decoders.
+    max_depth: usize,
+    /// Sticky exhaustion, including discarded alternatives.
+    exhausted: bool,
+}
+
+impl Default for BrotliBudget {
+    fn default() -> Self {
+        Self {
+            input: 16 * 1024 * 1024,
+            output: 16 * 1024 * 1024,
+            steps: 16_384,
+            depth: 0,
+            max_depth: 32,
+            exhausted: false,
+        }
+    }
+}
 
 /// Charge one map attempt, recording exhaustion for the document result.
 fn charge_map_replay() -> bool {
@@ -574,7 +604,18 @@ fn validate_document_with_map_limit(
     limit: usize,
 ) -> Vec<ValidationIssue> {
     MAP_REPLAY_BUDGET.with_borrow_mut(|budget| *budget = (limit, false));
+    BROTLI_BUDGET.with_borrow_mut(|budget| *budget = BrotliBudget::default());
     let issues = validate_document_inner(compiled, definitions, root_name, document);
+    if BROTLI_BUDGET.with_borrow(|budget| budget.exhausted) {
+        let mut issue = ValidationIssue::new(
+            Vec::new(),
+            "validation within the Brotli resource limits",
+            "Brotli resource limit exhausted",
+            Some("validation inconclusive: Brotli resource limit exhausted".to_owned()),
+        );
+        issue.inconclusive = true;
+        return vec![issue];
+    }
     if MAP_REPLAY_BUDGET.with_borrow(|budget| budget.1) {
         let mut issue = ValidationIssue::new(
             Vec::new(),
@@ -2087,6 +2128,9 @@ fn validate_ctlop_value(
         ".regexp" => {
             let _ = validate_regex_rhs(compiled, rhs, value, path, issues);
         },
+        ".x-brotli" => {
+            validate_brotli(compiled, definitions, rhs, value, path, issues);
+        },
         op if is_compression_ctlop(op) => {
             record_validation_warning_once(
                 path,
@@ -2247,6 +2291,171 @@ fn find_tag_inner_type(node: &WrappedNode) -> Option<&WrappedNode> {
         .iter()
         .rev()
         .find(|child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "type"))
+}
+
+/// Release the nesting charge after validation of a decompressed controller.
+struct BrotliDepth;
+
+impl Drop for BrotliDepth {
+    fn drop(&mut self) {
+        BROTLI_BUDGET.with_borrow_mut(|budget| budget.depth -= 1);
+    }
+}
+
+/// Decode one bounded standard Brotli stream and validate its original CBOR bytes.
+fn validate_brotli(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    rhs: &WrappedNode,
+    value: &Value,
+    path: &mut Vec<PathStep>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+
+    let Some(input) = value_to_bytes(value) else {
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "Brotli byte string",
+            format!("{value}"),
+            None,
+        ));
+        return;
+    };
+    let admitted = BROTLI_BUDGET.with_borrow_mut(|budget| {
+        if budget.exhausted || budget.depth >= budget.max_depth || input.len() > budget.input {
+            budget.exhausted = true;
+            false
+        } else {
+            budget.input -= input.len();
+            budget.depth += 1;
+            true
+        }
+    });
+    if !admitted {
+        return;
+    }
+    let _depth = BrotliDepth;
+    // Strict mode prevents large-window streams allocating beyond 16 MiB.
+    let mut state = BrotliState::new_strict(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let mut output = Vec::new();
+    let mut input_offset = 0;
+    let mut available_in = input.len();
+    let mut total_out = 0;
+    loop {
+        let remaining = BROTLI_BUDGET.with_borrow_mut(|budget| {
+            if budget.steps == 0 {
+                budget.exhausted = true;
+                None
+            } else {
+                budget.steps -= 1;
+                Some(budget.output)
+            }
+        });
+        let Some(remaining) = remaining else { return };
+        let mut chunk = [0_u8; 4096];
+        let mut available_out = chunk.len().min(remaining);
+        let mut output_offset = 0;
+        let before_in = input_offset;
+        let result = BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            input,
+            &mut available_out,
+            &mut output_offset,
+            &mut chunk,
+            &mut total_out,
+            &mut state,
+        );
+        if output_offset > remaining || output.try_reserve_exact(output_offset).is_err() {
+            BROTLI_BUDGET.with_borrow_mut(|budget| budget.exhausted = true);
+            return;
+        }
+        BROTLI_BUDGET.with_borrow_mut(|budget| budget.output -= output_offset);
+        let Some(produced) = chunk.get(..output_offset) else {
+            BROTLI_BUDGET.with_borrow_mut(|budget| budget.exhausted = true);
+            return;
+        };
+        output.extend_from_slice(produced);
+        match result {
+            BrotliResult::ResultSuccess if available_in == 0 => break,
+            BrotliResult::ResultSuccess | BrotliResult::ResultFailure => {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "one complete Brotli stream",
+                    "invalid stream",
+                    None,
+                ));
+                return;
+            },
+            BrotliResult::NeedsMoreOutput if remaining == output_offset => {
+                BROTLI_BUDGET.with_borrow_mut(|budget| budget.exhausted = true);
+                return;
+            },
+            BrotliResult::NeedsMoreInput if available_in == 0 => {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "one complete Brotli stream",
+                    "truncated stream",
+                    None,
+                ));
+                return;
+            },
+            _ if before_in == input_offset && output_offset == 0 => {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "one complete Brotli stream",
+                    "decoder made no progress",
+                    None,
+                ));
+                return;
+            },
+            _ => {},
+        }
+    }
+    let Ok(document) = Document::parse(&output) else {
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "one CBOR item",
+            "invalid decompressed CBOR",
+            None,
+        ));
+        return;
+    };
+    if document.items().len() != 1
+        || cbork_utils::serialization_checker::check_serialization(
+            &output,
+            cbork_utils::serialization_checker::SerializationMode::Cbor,
+            false,
+        )
+        .is_err()
+    {
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "one CBOR item",
+            "invalid decompressed CBOR",
+            None,
+        ));
+        return;
+    }
+    let Some(item) = document.items().first() else {
+        return;
+    };
+    let mut child_path = path.clone();
+    child_path.push(PathStep::EmbeddedItem(0));
+    if !check_map_keys(item, &mut child_path, issues) {
+        return;
+    }
+    let _floor = SerializationFloorReset::new();
+    let previous_source = set_current_source_bytes(&output);
+    let previous_path = set_current_source_path(path);
+    validate_schema_node(compiled, definitions, rhs, item, &mut child_path, issues);
+    restore_current_source_bytes(previous_source);
+    restore_current_source_path(previous_path);
 }
 
 /// Validate an embedded CBOR payload from a `bstr` and record a render hint.
@@ -9126,6 +9335,133 @@ headers = ( protected: bstr .size 0, unprotected: {} )
         );
 
         assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
+    fn validate_x_brotli_rejects_malformed_stream_regression() {
+        let issues =
+            validate_schema_bytes("brotli_malformed.cddl", b"root = bstr .x-brotli uint\n", &[
+                0x41, 0xFF,
+            ]);
+        assert!(!issues.is_empty(), "malformed Brotli stream was accepted");
+    }
+
+    #[test]
+    #[allow(clippy::assert_is_empty)]
+    fn validate_x_brotli_contract_regression() {
+        let check = |schema: &[u8], stream: &[u8]| {
+            let mut carrier = vec![0x40 + u8::try_from(stream.len()).unwrap()];
+            carrier.extend_from_slice(stream);
+            validate_schema_bytes("brotli_contract.cddl", schema, &carrier)
+        };
+        let valid = [0x0B, 0x00, 0x80, 0x01, 0x03];
+        assert!(check(b"root = bstr .x-brotli uint\n", &valid).is_empty());
+        assert!(!check(b"root = bstr .x-brotli tstr\n", &valid).is_empty());
+        let invalid_carrier =
+            validate_schema_bytes("brotli_non_bytes.cddl", b"root = bstr .x-brotli uint\n", &[
+                0x01,
+            ]);
+        assert!(!invalid_carrier.is_empty(), "non-byte carrier was accepted");
+        assert!(check(b"root = (bstr .size 5) .x-brotli uint\n", &valid).is_empty());
+        assert!(!check(b"root = (bstr .size 4) .x-brotli uint\n", &valid).is_empty());
+        assert!(!check(b"root = bstr .x-brotli uint\n", &valid[..4]).is_empty());
+        let mut trailing = valid.to_vec();
+        trailing.extend_from_slice(&valid);
+        assert!(!check(b"root = bstr .x-brotli uint\n", &trailing).is_empty());
+        let mut trailing_byte = valid.to_vec();
+        trailing_byte.push(0xFF);
+        assert!(!check(b"root = bstr .x-brotli uint\n", &trailing_byte).is_empty());
+        let empty = [0x3B];
+        assert!(!check(b"root = bstr .x-brotli uint\n", &empty).is_empty());
+        let invalid_trailing_item = [0x8B, 0x00, 0x80, 0x01, 0xFF, 0x03];
+        assert!(!check(b"root = bstr .x-brotli uint\n", &invalid_trailing_item).is_empty());
+        let invalid_cbor = [0x0B, 0x00, 0x80, 0xFF, 0x03];
+        let two_items = [0x8B, 0x00, 0x80, 0x01, 0x02, 0x03];
+        assert!(!check(b"root = bstr .x-brotli uint\n", &two_items).is_empty());
+        let canonical_map = [0x0B, 0x02, 0x80, 0xA2, 0x01, 0x01, 0x02, 0x02, 0x03];
+        let unordered_map = [0x0B, 0x02, 0x80, 0xA2, 0x02, 0x02, 0x01, 0x01, 0x03];
+        let schema = b"root = bstr .x-brotli (any .dtrm { * uint => uint })\n";
+        assert!(check(schema, &canonical_map).is_empty());
+        assert!(!check(schema, &unordered_map).is_empty());
+        let schema_path = write_temp_file("brotli_limits.cddl", b"root = bstr .x-brotli uint\n");
+        let compiled = CompiledCDDL::compile(&schema_path, None::<&Path>).unwrap();
+        let definitions = collect_definitions(&compiled.complete_nodes);
+        let document = Document::parse(&[0x45, 0x0B, 0x00, 0x80, 0x01, 0x03]).unwrap();
+        let run = |input, output, steps, max_depth| {
+            super::BROTLI_BUDGET.with_borrow_mut(|budget| {
+                *budget = super::BrotliBudget {
+                    input,
+                    output,
+                    steps,
+                    depth: 0,
+                    max_depth,
+                    exhausted: false,
+                };
+            });
+            super::MAP_REPLAY_BUDGET.with_borrow_mut(|budget| *budget = (16_384, false));
+            let issues = super::validate_document_inner(&compiled, &definitions, "root", &document);
+            (
+                issues,
+                super::BROTLI_BUDGET.with_borrow(|budget| budget.exhausted),
+            )
+        };
+        let (issues, exhausted) = run(5, 1, 1, 1);
+        assert!(issues.is_empty() && !exhausted, "{issues:?}");
+        for limits in [(4, 1, 1, 1), (5, 0, 1, 1), (5, 1, 0, 1), (5, 1, 1, 0)] {
+            assert!(run(limits.0, limits.1, limits.2, limits.3).1);
+        }
+        let nested_schema = write_temp_file(
+            "brotli_nested_limits.cddl",
+            b"root = bstr .x-brotli (bstr .x-brotli uint)\n",
+        );
+        let nested = CompiledCDDL::compile(&nested_schema, None::<&Path>).unwrap();
+        let nested_defs = collect_definitions(&nested.complete_nodes);
+        let nested_doc = Document::parse(&[
+            0x4A, 0x8B, 0x02, 0x80, 0x45, 0x0B, 0x00, 0x80, 0x01, 0x03, 0x03,
+        ])
+        .unwrap();
+        for (input, output, steps, depth, expected) in [
+            (15, 7, 2, 2, false),
+            (14, 7, 2, 2, true),
+            (15, 6, 2, 2, true),
+            (15, 7, 1, 2, true),
+            (15, 7, 2, 1, true),
+        ] {
+            super::BROTLI_BUDGET.with_borrow_mut(|budget| {
+                *budget = super::BrotliBudget {
+                    input,
+                    output,
+                    steps,
+                    depth: 0,
+                    max_depth: depth,
+                    exhausted: false,
+                };
+            });
+            let nested_issues =
+                super::validate_document_inner(&nested, &nested_defs, "root", &nested_doc);
+            let exhausted = super::BROTLI_BUDGET.with_borrow(|budget| budget.exhausted);
+            assert_eq!(exhausted, expected, "{nested_issues:?}");
+            if !expected {
+                assert!(nested_issues.is_empty(), "{nested_issues:?}");
+            }
+        }
+        let alt_schema = write_temp_file(
+            "brotli_alternative_limits.cddl",
+            b"root = (bstr .x-brotli uint) / bstr\n",
+        );
+        let alt = CompiledCDDL::compile(&alt_schema, None::<&Path>).unwrap();
+        let alt_defs = collect_definitions(&alt.complete_nodes);
+        super::BROTLI_BUDGET.with_borrow_mut(|budget| {
+            *budget = super::BrotliBudget {
+                input: 4,
+                ..super::BrotliBudget::default()
+            };
+        });
+        drop(super::validate_document_inner(
+            &alt, &alt_defs, "root", &document,
+        ));
+        assert!(super::BROTLI_BUDGET.with_borrow(|budget| budget.exhausted));
+        assert!(!check(b"root = bstr .x-brotli uint\n", &invalid_cbor).is_empty());
     }
 
     #[test]
