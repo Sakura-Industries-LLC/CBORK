@@ -1,0 +1,8 @@
+;@ CBORK: Library
+;@ CBORK: Export
+;! ### widget
+;! Public widget that does a thing.
+widget = {
+  name: tstr,
+  count: uint,
+}

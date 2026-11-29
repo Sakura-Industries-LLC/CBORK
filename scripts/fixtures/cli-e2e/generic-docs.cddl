@@ -1,0 +1,14 @@
+;! # Fixture
+;! File docs.
+;@ CBORK: Library
+
+;! ### COSE_Encrypt0
+;! Documented exported generic definition.
+;!
+;! **`headers`** are the protected headers.
+;! **`payload`** is the plaintext model.
+;@ CBORK: Export
+COSE_Encrypt0<headers, payload> = [
+  headers,
+  payload: bstr,
+]

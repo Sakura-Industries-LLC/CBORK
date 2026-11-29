@@ -1,0 +1,11 @@
+;! 3. For each recipient:
+;!    a. Derive the blinded recipient tag from the context hash and
+;!       recipient public key.
+;!    b. HPKE-seal the CEK to the recipient's public key using the
+;!       X-Wing KEM.
+;!    c. Store the 1120-byte encapsulation in unprotected header `-4`.
+;!    d. Store the 48-byte encrypted CEK as the recipient ciphertext.
+;!    e. Build HPKE-9-KE protected headers: `{1: 57, 4: tag}`.
+;! 4. Emit `[headers, ciphertext, [recipient1, ...]]`.
+
+rule = 1

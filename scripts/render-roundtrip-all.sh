@@ -16,6 +16,7 @@ mapfile -d '' schemas < <(
         -path "$ROOT/plans" -prune -o \
         -path "$ROOT/cddl/vectors/project/negative" -prune -o \
         -path "$ROOT/cddl/vectors/project/semantic-errors" -prune -o \
+        -path "$ROOT/scripts/fixtures/cli-e2e" -prune -o \
         -path "$ROOT/cddl/vectors/project/bugs" -prune -o \
         -type f -name '*.cddl' -print0 | sort -z
 )

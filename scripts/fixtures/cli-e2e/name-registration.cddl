@@ -1,0 +1,8 @@
+;! # Name Registration Payload v1
+;!
+;! ## Overview
+;!
+;! This file defines the v1 name-registration payload that is carried inside a blockchain transaction.
+;! The blockchain transaction wrapper itself is out of scope here.
+
+rule = 1   	
