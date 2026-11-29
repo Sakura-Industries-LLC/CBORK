@@ -8781,6 +8781,45 @@ MIN = 2
     }
 
     #[test]
+    fn validate_member_bare_integer_range_boundaries() {
+        let schema = b"root = [ value: 2..5 ]\n";
+        for value in 2..=5 {
+            let cbor = [0x81, value];
+            let issues = validate_schema_bytes("member_range.cddl", schema, &cbor);
+            assert!(issues.is_empty(), "{value}: {issues:#?}");
+        }
+        for cbor in [
+            &[0x81, 0x01][..],
+            &[0x81, 0x06][..],
+            &[0x81, 0x21][..],
+            &[0x81, 0x61, b'3'][..],
+            &[0x81, 0xF6][..],
+        ] {
+            let issues = validate_schema_bytes("member_range.cddl", schema, cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
+
+        let schema = b"root = { value: 2..5 }\n";
+        for value in 2..=5 {
+            let cbor = [0xA1, 0x65, b'v', b'a', b'l', b'u', b'e', value];
+            let issues = validate_schema_bytes("map_member_range.cddl", schema, &cbor);
+            assert!(issues.is_empty(), "{value}: {issues:#?}");
+        }
+        for value in [
+            &[0x01][..],
+            &[0x06][..],
+            &[0x21][..],
+            &[0x61, b'3'][..],
+            &[0xF6][..],
+        ] {
+            let mut cbor = vec![0xA1, 0x65, b'v', b'a', b'l', b'u', b'e'];
+            cbor.extend_from_slice(value);
+            let issues = validate_schema_bytes("map_member_range.cddl", schema, &cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
+    }
+
+    #[test]
     fn validate_splices_group_choice_into_array() {
         let schema = br"
 root = [ threshold: uint, keyset-3 / keyset-5 ]
