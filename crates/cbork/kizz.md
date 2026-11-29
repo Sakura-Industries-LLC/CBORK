@@ -1,14 +1,14 @@
 # CLI release builds
 
 These targets match the [GitHub release matrix](../../.github/workflows/release.yml).
-From the repository root, run `kizz build release` for all four or `kizz build <triple>` for one.
+From the repository root, run `kizz build release` for all five or `kizz build <triple>` for one.
 Each binary is written to `target/kizz/<triple>/release/cbork`, with an `.exe` suffix on Windows.
 
 Install the Rust standard library for each target you plan to build.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
-    x86_64-pc-windows-msvc aarch64-apple-darwin
+    x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin
 ```
 
 The Linux and macOS builds use [cargo-zigbuild] with Zig for both Rust linking and C compilation.
@@ -50,21 +50,27 @@ env.inherit("XWIN_CACHE_DIR")
 build_release("x86_64-pc-windows-msvc", ["xwin", "build"])
 ```
 
-## macOS ARM64
+## macOS
 
-Set `SDKROOT` to the absolute path of a macOS SDK that includes the Security and CoreFoundation frameworks.
-The minimum macOS version defaults to 11.0, matching Rust's Apple ARM64 default.
+No separate macOS SDK is required by default.
+If linking requires an Apple framework not provided by Zig, set `SDKROOT` to the absolute path of a macOS SDK.
+Both builds default to a minimum macOS version of 11.0.
 Set `MACOSX_DEPLOYMENT_TARGET` to override it.
 
-```starlark release aarch64-apple-darwin name=macos-arm64
-load("../../scripts/kizz/rust.star", "build_with_zig")
+### ARM64
 
-sdk = env.caller("SDKROOT")
-if not sdk or not sdk.startswith("/") or not fs.exists(sdk + "/System/Library/Frameworks"):
-    fail("Set SDKROOT to the absolute path of a macOS SDK with system frameworks.")
-env.inherit("SDKROOT")
-env.set("MACOSX_DEPLOYMENT_TARGET", env.caller("MACOSX_DEPLOYMENT_TARGET", "11.0"))
-build_with_zig("aarch64-apple-darwin")
+```starlark release aarch64-apple-darwin name=macos-arm64
+load("../../scripts/kizz/rust.star", "build_macos")
+
+build_macos("aarch64-apple-darwin")
+```
+
+### x86-64
+
+```starlark release x86_64-apple-darwin name=macos-x86-64
+load("../../scripts/kizz/rust.star", "build_macos")
+
+build_macos("x86_64-apple-darwin")
 ```
 
 [cargo-zigbuild]: https://github.com/rust-cross/cargo-zigbuild

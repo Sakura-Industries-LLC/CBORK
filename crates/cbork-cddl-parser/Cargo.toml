@@ -2,7 +2,7 @@
 
 [package]
 name = "cbork-cddl-parser"
-version = "0.0.3"
+version = "0.0.4"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
@@ -21,4 +21,4 @@ workspace = true
 pest = { version = "2.9.6", features = ["std", "pretty-print", "memchr", "const_prec_climber"] }
 pest_derive = { version = "2.9.6", features = ["grammar-extras"] }
 anyhow = "1.0"
-cbork-catalog = { path = "../cbork-catalog", version = "0.0.1" }
+cbork-catalog = { path = "../cbork-catalog", version = "0.0.2" }

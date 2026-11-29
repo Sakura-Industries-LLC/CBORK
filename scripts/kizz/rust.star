@@ -57,6 +57,12 @@ def build_with_zig(target, variables = {}):
     env.inherit("CARGO_ZIGBUILD_ZIG_PATH", "CARGO_ZIGBUILD_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR")
     build_release(target, "zigbuild", variables)
 
+def build_macos(target):
+    if env.caller("SDKROOT"):
+        env.inherit("SDKROOT")
+    env.set("MACOSX_DEPLOYMENT_TARGET", env.caller("MACOSX_DEPLOYMENT_TARGET", "11.0"))
+    build_with_zig(target)
+
 def check_cli():
     build_native()
     binary = task.dir + "/" + TARGET_DIR + "/release/cbork"

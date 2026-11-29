@@ -1,10 +1,10 @@
 # Build and publish `cbork` CLI binaries when a `v*` tag is pushed.
 #
 # The tag must match the `cbork` crate version (`crates/cbork/Cargo.toml`),
-# e.g. `v0.0.20`. Library crate versions are independent and not checked.
+# e.g. `v0.0.21`. Library crate versions are independent and not checked.
 #
-# Each target is built natively on a matching runner; `rumdl` pulls in
-# jemalloc (unix) / mimalloc (msvc) C code, so cross-compiling is avoided.
+# Build unsigned binaries for every target on x86-64 Linux using Kizz.
+# Artifact provenance does not sign the binaries themselves.
 
 name: release
 
@@ -20,9 +20,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: "1.99.1"
   CARGO_TERM_COLOR: always
-  # The workspace denies all warnings; lint enforcement belongs to `just fix-ci`,
+  # The workspace denies all warnings; lint enforcement belongs to `kizz build ci`,
   # not the release build, so a new compiler lint cannot block a tagged release.
   RUSTFLAGS: --cap-lints=warn
 
@@ -38,12 +37,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          version: "2026.11.3"
+          add_shims_to_path: false
       - name: Compare tag with crate version
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 --locked \
+          version=$(mise exec -- cargo metadata --no-deps --format-version 1 --locked \
             | jq -r '.packages[] | select(.name == "cbork") | .version')
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
             echo "::error::Tag ${GITHUB_REF_NAME} does not match cbork version ${version}"
@@ -62,57 +62,51 @@ jobs:
       # The release job still requires every build to succeed.
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-          - os: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - x86_64-pc-windows-msvc
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: ubuntu-24.04
+    env:
+      MISE_ENV: ci
     steps:
-      # Keep LF endings on Windows: build.rs embeds the agent-skill files verbatim.
-      - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
-      - name: Install musl toolchain
-        if: contains(matrix.target, 'musl')
+          version: "2026.11.3"
+          add_shims_to_path: false
+      - name: Install Rust target
+        run: mise exec -- rustup target add "${{ matrix.target }}"
+      - name: Cross-build with Kizz
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-          target_env=$(echo "${{ matrix.target }}" | tr '-' '_')
-          echo "CC_${target_env}=musl-gcc" >> "$GITHUB_ENV"
-      # aarch64 musl:
-      # * Build jemalloc for up to 64 KiB pages so the binary also runs on
-      #   16K/64K page kernels (Asahi, some RHEL/Ampere setups).
-      # * GCC defaults to -moutline-atomics on aarch64, which calls libgcc
-      #   helpers that need glibc's __getauxval. Under musl-gcc they fail to
-      #   link, so jemalloc's configure finds no atomics and the C build fails.
-      #   Inline the atomics instead.
-      - name: Configure aarch64 musl C builds
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: |
-          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
-          echo "CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics" >> "$GITHUB_ENV"
-      - name: Build
-        run: cargo build --release --locked -p cbork --target "${{ matrix.target }}"
+          case "${TARGET}" in
+            x86_64-pc-windows-msvc)
+              # Use the Ubuntu runner's LLVM tools under their unversioned names.
+              export PATH="/usr/lib/llvm-18/bin:${PATH}"
+              mise exec cargo:cargo-xwin@0.20.2 -- kizz build "${TARGET}"
+              ;;
+            *)
+              mise exec zig@0.15.2 cargo:cargo-zigbuild@0.20.1 -- kizz build "${TARGET}"
+              ;;
+          esac
       - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          name="cbork-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="cbork-${GITHUB_REF_NAME}-${TARGET}"
           ext=""
-          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          if [[ "${TARGET}" == *-windows-* ]]; then ext=".exe"; fi
           mkdir "${name}"
-          cp "target/${{ matrix.target }}/release/cbork${ext}" "${name}/"
+          cp "target/kizz/${TARGET}/release/cbork${ext}" "${name}/"
           cp README.md crates/cbork/LICENSE LICENSE-AGPL-3.0 "${name}/"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a -tzip "${name}.zip" "${name}"
+          if [[ "${TARGET}" == *-windows-* ]]; then
+            python3 -m zipfile -c "${name}.zip" "${name}"
           else
             tar -czf "${name}.tar.gz" "${name}"
           fi

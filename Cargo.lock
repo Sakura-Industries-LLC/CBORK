@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "cbork"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "anyhow",
  "bpaf",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "cbork-abnf-parser"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "pest",
  "pest_derive",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "cbork-catalog"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "phf 0.14.0",
  "phf_codegen",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "cbork-cddl-compiler"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "base45",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "cbork-cddl-parser"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "cbork-catalog",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "cbork-edn"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "half",
  "minicbor",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "cbork-utils"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "half",
  "minicbor",
