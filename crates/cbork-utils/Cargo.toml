@@ -8,7 +8,6 @@ description = "Shared CBOR utility helpers used across the CBORK workspace."
 readme = "README.md"
 authors.workspace = true
 repository.workspace = true
-exclude = ["moon.yml"]
 
 [lints]
 workspace = true

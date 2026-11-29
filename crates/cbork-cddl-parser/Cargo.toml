@@ -10,7 +10,6 @@ description = "Parser and validator for the CDDL grammar defined in RFC 8610 and
 readme = "README.md"
 authors.workspace = true
 repository.workspace = true
-exclude = ["moon.yml"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

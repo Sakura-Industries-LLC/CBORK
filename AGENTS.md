@@ -16,7 +16,7 @@ It applies to the entire repository unless a more specific `AGENTS.md` exists in
 * Follow the existing module layout and crate boundaries; do not split or merge crates without explicit direction.
 * Match the existing style and patterns.
   The workspace enforces a strict clippy/lints setup via `[workspace.lints]`; do not relax it locally.
-* For validation, run `just fix-ci` (containerized, recommended).
+* For validation, run `kizz build ci`.
 
 ## CDDL Fixtures and RFC Reference Material
 
@@ -40,11 +40,10 @@ It applies to the entire repository unless a more specific `AGENTS.md` exists in
 * Follow existing Markdown style:
     * Respect the "one sentence per line" convention where it is used.
     * Keep headings, link styles, and admonitions consistent with nearby text.
-* The repository is rumdl-linted; `just fix` auto-fixes what it can.
+* The repository is rumdl-linted.
+  Run `kizz build fix` to apply available Rust and Markdown fixes.
 * When adding terminology that is likely to trigger the spell checker,
   add it to `.config/dictionaries/project.dic` in **sorted order**.
-* If the user asks for validation, suggest or run:
-    * `just fix-ci`
 
 ## Licensing and Release Hygiene
 
@@ -74,17 +73,9 @@ It applies to the entire repository unless a more specific `AGENTS.md` exists in
 
 ## Commands and Validation
 
-The minimum local tooling is:
-
-* [`just`](https://github.com/casey/just) — the task runner
-* [Podman](https://podman.io/) — the container runtime
-* the [`sakura-dev-tools`](https://github.com/Sakura-Industries-LLC/CBORK) build image, which provides `moon`, `rustup`/`cargo`,
-  `cargo deny`, `cargo-nextest`, `rumdl`, and `cspell` (the `just` recipes build it on demand)
-
-Primary check (recommended): `just fix-ci` — containerized, runs via Podman, includes license checks via `cargo deny`.
-
-For markdown and spell checks, use `just ci`.
-NEVER, run the underlying `moon run root:markdown-check root:spell-check`.
+See [Kizz build and checks](kizz.md) for tool requirements and build commands.
+Run `kizz build ci` for CI checks, including Markdown, spelling, and dependency licenses and bans.
+Run `kizz run fix-ci` to apply fixes and check the workspace in the development environment.
 
 ## Things to Avoid
 

@@ -23,11 +23,6 @@ Thumbs.db
 # Environment
 .env.local
 
-# Moon cache
-.moon/cache/
-.moon/docker-cache/
-.moon/container-cache/
-
 # uv (Python) cache
 .uv-cache/
 
@@ -43,4 +38,3 @@ tools/target/
 extension/zed/grammars/
 __pycache__
 tmp/
-.moon/workspace-cache/

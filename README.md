@@ -395,42 +395,18 @@ plans/                   release / restructure plans tracking in-flight work
 
 ## Develop
 
-To work on this repository locally you need:
+See [Kizz build and checks](kizz.md) for tool requirements, native builds, and cross-compilation for the release matrix.
+Run `kizz build fix` to apply available Rust and Markdown fixes.
+Run `kizz run fix-ci` to apply fixes and check the workspace in the development environment.
 
-* [`just`](https://github.com/casey/just) — the task runner that drives everything below
-* [Podman][podman] — the container runtime used by the shared validation flow
-* the [`sakura-dev-tools`][sakura-dev-tools] build image, which provides `moon`, `rustup`/`cargo`, `cargo deny`, `cargo-nextest`,
-  `rumdl`, and `cspell` (the `just` recipes below build it on demand)
-
-The shared validation flow is containerized:
-
-```shell
-just fix-ci
-```
-
-This builds the shared tools image if needed, then runs `moon run :fix && moon run :ci` inside the container.
-For a single side of that flow, use `just fix` or `just ci`.
-To bypass the container and run moon directly on the host, use `just local fix` / `just local ci`.
-
-On x86-64 Linux, the [Kizz build and checks](kizz.md) also cover native builds and cross-compilation for the release matrix.
-
-The `cbork` Rust crate, the `cbork-cddl-*` Rust crates,
-and the supporting documentation under `rfc/` and `cddl/` are worked on through the same container flow.
-The tree-sitter grammar under `extension/zed/grammars/cddl/` is a separate subproject
-(its own container toolchain; see its `AGENTS.md`).
-
-[podman]: https://podman.io/
-[sakura-dev-tools]: https://github.com/Sakura-Industries-LLC/CBORK
+The tree-sitter grammar under `extension/zed/grammars/cddl/` is a separate subproject with its own toolchain.
+See its `AGENTS.md`.
 
 ## Testing and validation
 
-`just fix-ci` runs:
-
-* `cargo fmt --check` and `cargo clippy -- -D warnings`
-* license checks (`cargo deny check licenses bans` and `cargo deny check advisories`)
-* the cbork crate's release build and the full `cargo nextest` suite
-* markdown lint (`rumdl check`) and spell-check (`cspell`) across the documentation
-* a release build of the `cbork` binary and a strict lint pass over `cddl/rfc-std/`
+Run `kizz build ci` from the repository root.
+GitHub CI runs the same checks, including Rust formatting and lints, dependency licenses and bans, the nextest suite,
+Markdown lint and spelling, and CLI integration tests against the native release binary.
 
 ## License
 

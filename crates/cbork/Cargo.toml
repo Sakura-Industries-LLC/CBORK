@@ -8,7 +8,6 @@ description = "Command-line tool for CDDL linting, validation, and effective CDD
 readme = "README.md"
 authors.workspace = true
 repository.workspace = true
-exclude = ["moon.yml"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

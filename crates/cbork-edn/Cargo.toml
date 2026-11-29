@@ -8,7 +8,6 @@ description = "CBOR Extended Diagnostic Notation (EDN) parser and encoder for th
 readme = "README.md"
 authors.workspace = true
 repository.workspace = true
-exclude = ["moon.yml"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

@@ -8,7 +8,6 @@ description = "CDDL compiler and semantic resolver with control-operator support
 readme = "README.md"
 authors.workspace = true
 repository.workspace = true
-exclude = ["moon.yml"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
