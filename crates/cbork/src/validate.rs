@@ -8202,6 +8202,51 @@ one-pq-private-key //= (-50 => bstr .size 32)
     }
 
     #[test]
+    fn uuidv7_nested_root_constraints() {
+        let schemas: &[&[u8]] = &[
+            br"
+root = [ bstr .cbor headers ]
+headers = { ver: uuid }
+uuid = bstr .abnfb uuid-grammar
+uuid-grammar = 'UUIDv7 = 6OCTET %x70-7F OCTET %x80-BF 7OCTET'
+",
+            br"
+root = [ uint, [ tstr, uuid, uint ] ]
+uuid = bstr .abnfb uuid-grammar
+uuid-grammar = 'UUIDv7 = 6OCTET %x70-7F OCTET %x80-BF 7OCTET'
+",
+        ];
+        for (shape, schema) in schemas.iter().enumerate() {
+            for (version, variant, valid) in
+                [(0x70, 0x80, true), (0x40, 0x80, false), (0x70, 0x40, false)]
+            {
+                let mut uuid = [0u8; 16];
+                uuid[6] = version;
+                uuid[8] = variant;
+                let mut cbor = if shape == 0 {
+                    vec![0x81, 0x56, 0xA1, 0x63, b'v', b'e', b'r', 0x50]
+                } else {
+                    vec![0x82, 0x00, 0x83, 0x61, b'x', 0x50]
+                };
+                cbor.extend_from_slice(&uuid);
+                if shape == 1 {
+                    cbor.push(0x00);
+                }
+                let issues = validate_schema_bytes("uuidv7_nested_root.cddl", schema, &cbor);
+                assert!(
+                    issues.iter().all(|issue| !issue.inconclusive),
+                    "{issues:#?}"
+                );
+                assert_eq!(
+                    issues.is_empty(),
+                    valid,
+                    "shape {shape}, version {version:x}, variant {variant:x}: {issues:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn validate_accepts_named_bstr_type_memberkey() {
         // RFC 8610 §3.5.2: an unquoted identifier on the LHS of `=>` is a
         // TYPE, not a bareword literal. `buuidv4 => any` must match a map
