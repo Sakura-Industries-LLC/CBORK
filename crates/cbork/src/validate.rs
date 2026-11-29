@@ -4514,7 +4514,10 @@ fn format_root_selection_error(
         RootSelectionError::IndefiniteRoot { name, .. } => {
             format!(
                 "validation error: \"{name}\" names a CDDL group; \
-                 groups are indefinite and cannot be selected as the validation root"
+                 groups are indefinite and cannot be selected as the validation root. \
+                 To validate a map-member group, declare a complete map rule in the \
+                 primary schema, for example `wrapper = {{ {name} }}`, and select \
+                 it with `--type wrapper` (use an array wrapper for array-member groups)"
             )
         },
     }
@@ -9443,6 +9446,56 @@ headers = ( protected: bstr .size 0, unprotected: {} )
                 explicit: true
             } if name == "member"
         ));
+    }
+
+    #[test]
+    fn selected_map_group_requires_whole_item_wrapper() {
+        let dir = write_temp_dir_tree(&["selected_map_group_wrapper"]);
+        let schema = write_cddl(
+            &dir,
+            "schema.cddl",
+            b"wrapper = { member }\nmember = ( key: uint )\n",
+        );
+        let valid = write_cbor(&dir, "valid.cbor", &[0xA1, 0x63, b'k', b'e', b'y', 0x01]);
+        let invalid = write_cbor(&dir, "invalid.cbor", &[0xA1, 0x63, b'k', b'e', b'y', 0x20]);
+        assert!(exec(
+            &schema,
+            Some(&valid),
+            false,
+            false,
+            false,
+            Some("wrapper"),
+            true
+        ));
+        assert!(!exec(
+            &schema,
+            Some(&invalid),
+            false,
+            false,
+            false,
+            Some("wrapper"),
+            true
+        ));
+        assert!(!exec(
+            &schema,
+            Some(&valid),
+            false,
+            false,
+            false,
+            Some("member"),
+            true
+        ));
+
+        let compiled = CompiledCDDL::compile(&schema, None::<&Path>).expect("schema compiles");
+        let err = resolve_validation_root(&compiled, &schema, Some("member"))
+            .expect_err("a group is not a complete item");
+        assert!(matches!(err, RootSelectionError::IndefiniteRoot {
+            explicit: true,
+            ..
+        }));
+        let rendered = format_root_selection_error(&err, &schema);
+        assert!(rendered.contains("wrapper = { member }"), "{rendered}");
+        assert!(rendered.contains("--type wrapper"), "{rendered}");
     }
 
     #[test]
