@@ -1,3 +1,0 @@
-id: "crates/cbork-cddl-parser"
-language: "rust"
-layer: "library"

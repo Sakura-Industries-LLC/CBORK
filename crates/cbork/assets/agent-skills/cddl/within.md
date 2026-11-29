@@ -142,5 +142,4 @@ When `cbork lint` raises `E030`:
    A mismatch in the matrix above is the most common cause.
 3. Compare the controllers.
    A subtype mismatch on the controller surfaces as the same `E030`; render the controllers to see whether one narrows the other.
-4. If the LHS uses `any` as the carrier, see `any-as-lhs.md`
-   for the special-case behaviour.
+4. If the LHS uses `any` as the carrier, see `any-as-lhs.md` for the special-case behaviour.

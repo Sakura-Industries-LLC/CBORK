@@ -51,14 +51,11 @@ the `any` form just doesn't add a redundant `bstr` constraint at the use site.
 
 Use `any` on the LHS when:
 
-* The rule is meant to convey "some serialization of `T`"
-  without taking a position on whether the wrapping carrier
-  is a byte string or some other CBOR item.
-* The schema is being authored at a level where the carrier
-  is not yet known and you want to defer that decision.
-* You are writing a generic whose instantiation may use
-  either `bstr` or `any` as the outer carrier and you want
-  the generic definition to be permissive.
+* The rule is meant to convey "some serialization of `T`" without taking a position on whether the wrapping carrier is a byte string
+  or some other CBOR item.
+* The schema is being authored at a level where the carrier is not yet known and you want to defer that decision.
+* You are writing a generic whose instantiation may use either `bstr` or `any` as the outer carrier
+  and you want the generic definition to be permissive.
 
 <!-- rumdl-disable MD040 -->
 
@@ -78,8 +75,7 @@ Use `bstr` on the LHS when:
 
 * The wire format carries the value as a byte string and the schema should reflect that.
   For example, a `bstr .cbor headers` field on a COSE envelope is a byte string on the wire and should be written as such.
-* The `bstr` carrier narrows the type in a way the consumer
-  relies on (for example, a hash or digest field).
+* The `bstr` carrier narrows the type in a way the consumer relies on (for example, a hash or digest field).
 * You are using the `.x-enc` / `.x-hash` / `.x-compressed` family — those operators expect `bstr` and reject `any`.
   See `experimental-ctlops.md` for that surface.
 

@@ -1758,17 +1758,9 @@ fn generic_expansion_runs_before_ctlop_folding() {
     );
 }
 
-/// Resolve a path under the workspace root from a test fixture
-/// fragment.  Tests live in this crate but the fixtures live in the
-/// top-level `cddl/vectors/...` tree, so we walk up from
-/// `CARGO_MANIFEST_DIR` to the workspace root and join the fragment.
+/// Resolve a workspace fixture relative to the test runner’s crate directory.
 fn fixture_path(rel: &str) -> std::path::PathBuf {
-    #[allow(clippy::expect_used, reason = "Allowed in tests")]
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .join(rel)
+    Path::new("../..").join(rel)
 }
 
 #[test]

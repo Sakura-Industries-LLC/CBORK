@@ -59,7 +59,6 @@ unescaped_backticks = "deny"
 [workspace.package]
 authors = ["Sakura Industries LLC"]
 edition = "2024"
-homepage = "https://github.com/Sakura-Industries-LLC/CBORK"
 license = "MPL-2.0"
 repository = "https://github.com/Sakura-Industries-LLC/CBORK"
 rust-version = "1.96.0"

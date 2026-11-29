@@ -1,15 +1,13 @@
 [package]
 name = "cbork-utils"
-version = "0.0.5"
+version = "0.0.6"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "Shared CBOR utility helpers used across the CBORK workspace."
 readme = "README.md"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
-exclude = ["moon.yml"]
 
 [lints]
 workspace = true

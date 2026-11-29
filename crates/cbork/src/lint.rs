@@ -440,6 +440,40 @@ fn print_path_line(result: &LintFileResult) {
     );
 }
 
+/// MD001 sees one synthetic document, but definition headings must start
+/// at level three regardless of the preceding block's heading level.
+fn protected_definition_heading_lines(
+    source: &str,
+    synthetic: &cbork_cddl_compiler::SyntheticMarkdown,
+) -> Vec<usize> {
+    let scan = scan_doc_blocks(source);
+    let protected: Vec<_> = scan
+        .iter()
+        .filter_map(|(block, binding)| {
+            let line = block
+                .lines
+                .iter()
+                .find(|line| !line.text.trim().is_empty())?;
+            (binding.definition_line.is_some() && line.text.trim_start().starts_with("### "))
+                .then_some(line.line)
+        })
+        .collect();
+    synthetic
+        .lines
+        .iter()
+        .filter_map(|line| {
+            match line.kind {
+                cbork_cddl_compiler::SyntheticLineKind::DocLine { source_line, .. }
+                    if protected.contains(&source_line) =>
+                {
+                    Some(line.output_line)
+                },
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Run the `--doc` documentation linting pass against the compiled
 /// source. Returns the diagnostics emitted by step 6 (transform
 /// safety), step 7 (rumdl integration mapped back through step 8),
@@ -497,9 +531,18 @@ fn run_doc_lint(
         };
 
     if opts.doc.apply_fixes {
+        let protected_lines = protected_definition_heading_lines(&source_text, &synthetic);
+        let fix_warnings: Vec<_> = rumdl_warnings
+            .iter()
+            .filter(|warning| {
+                warning.rule_name.as_deref() != Some("MD001")
+                    || !protected_lines.contains(&warning.line)
+            })
+            .cloned()
+            .collect();
         // Step 10: rumdl fix pass in memory.
         let fixed_synthetic =
-            match cbork_cddl_compiler::apply_rumdl_fixes(&synthetic, &rumdl_warnings) {
+            match cbork_cddl_compiler::apply_rumdl_fixes(&synthetic, &fix_warnings) {
                 Ok(fixed) => fixed,
                 Err(e) => {
                     diagnostics.push(Diagnostic {
@@ -560,12 +603,26 @@ fn run_doc_lint(
     let mapped = map_rumdl_diagnostics(rumdl_warnings, &synthetic, &source_text, source_path);
     diagnostics.extend(mapped.diagnostics);
 
-    // Step 9: run the semantic doc-lint pass. The "exported" set
-    // comes from the real `;@ CBORK: Export` directive model
-    // (compiled.exported_names) rather than the old extern declarations.
-    let scan = scan_doc_blocks(&source_text);
-    let semantics = check_doc_semantics(
+    diagnostics.extend(semantic_doc_diagnostics(
         &source_text,
+        source_path,
+        compiled,
+        opts,
+    ));
+
+    diagnostics
+}
+
+/// Collect semantic documentation diagnostics for the current source.
+fn semantic_doc_diagnostics(
+    source_text: &str,
+    source_path: &Path,
+    compiled: &CompiledCDDL,
+    opts: &LintRunOptions,
+) -> Vec<Diagnostic> {
+    let scan = scan_doc_blocks(source_text);
+    check_doc_semantics(
+        source_text,
         source_path,
         &compiled.user_nodes,
         &scan,
@@ -573,10 +630,8 @@ fn run_doc_lint(
             doc_internal: opts.doc.doc_internal,
             exported_names: compiled.exported_names.clone(),
         },
-    );
-    diagnostics.extend(semantics.diagnostics);
-
-    diagnostics
+    )
+    .diagnostics
 }
 
 /// Recompile the just-written fixed file and collect post-fix doc diagnostics.
@@ -601,7 +656,7 @@ fn fixed_cddl_written_diagnostic(source_path: &Path) -> Diagnostic {
     Diagnostic {
         code: "W035",
         level: DiagnosticLevel::Warning,
-        message: "--doc --fix wrote the fixed CDDL back to disk".to_owned(),
+        message: "--doc --fix wrote the fixed CDDL back to disk; this warning causes failure with --fail-on-warnings".to_owned(),
         source_file: Some(source_path.to_path_buf()),
         span: None,
         previous_origin: None,
@@ -1173,6 +1228,30 @@ mod tests {
     }
 
     #[test]
+    fn lint_exported_rules_are_reachability_roots() {
+        let path = write_temp_file(
+            "lint_exported_reachability.cddl",
+            ";@ CBORK: Library\nroot = uint\n;@ CBORK: Export\npublic-rule = helper\nhelper = tstr\nunused = bool\n",
+        );
+        let compiled = check_file(&path).expect("library should compile");
+        let unreferenced: Vec<_> = compiled
+            .warnings
+            .iter()
+            .filter(|d| d.code == "E020")
+            .collect();
+        assert!(
+            unreferenced.iter().any(|d| d.message.contains("`unused`")),
+            "{unreferenced:#?}"
+        );
+        assert!(
+            !unreferenced
+                .iter()
+                .any(|d| d.message.contains("`public-rule`") || d.message.contains("`helper`")),
+            "{unreferenced:#?}"
+        );
+    }
+
+    #[test]
     fn lint_succeeds_for_library_with_unresolved_external_names() {
         let path = write_temp_file(
             "lint_library_external_refs.cddl",
@@ -1261,8 +1340,7 @@ mod tests {
 
     #[test]
     fn lint_accepts_rfc9741_legacy_ip_address_vector() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../cddl/vectors/rfc/rfc9741_legacy-ip-address.cddl");
+        let path = PathBuf::from("../../cddl/vectors/rfc/rfc9741_legacy-ip-address.cddl");
 
         let compiled = check_file(&path).expect("RFC 9741 vector should compile");
 
@@ -2092,108 +2170,40 @@ mod tests {
         assert_eq!(synthetic.text, "# Title\nDescription");
     }
 
-    // Step 9 / Step 10 CLI integration: the doc-lint fixtures under
-    // `cddl/vectors/project/{positive,negative}/doc_lint/` exercise the
-    // real `;@ CBORK: Export` directive model. The fixture-local
-    // `cddl/vectors/project/.rumdl.toml` disables the noisy style rules
-    // so the only diagnostics come from the semantic checks.
-
-    fn run_doc_lint_cli(rel: &str) -> (i32, String) {
-        let path = repo_root().join(rel);
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .arg("--doc")
-            .arg(&path)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork lint --doc");
-        let exit_code = output.status.code().unwrap_or(-1);
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        (exit_code, combined)
-    }
-
     #[test]
-    fn cli_doc_lint_positive_exported_definition_with_h3_passes() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/positive/doc_lint/doc_exported_definition_with_h3.cddl",
-        );
-        assert_eq!(
-            code, 0,
-            "expected positive fixture to pass, got exit {code} and output:\n{output}"
-        );
-        assert!(
-            !output.contains("E030")
-                && !output.contains("E031")
-                && !output.contains("E032")
-                && !output.contains("E033"),
-            "positive fixture must not emit doc-semantic diagnostics, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_negative_exported_missing_docs_emits_e032() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/negative/doc_lint/doc_exported_missing_docs.cddl",
-        );
-        assert_eq!(
-            code, 0,
-            "expected negative fixture to fail with warnings but exit 0 (no errors), got {code}:\n{output}"
-        );
-        assert!(
-            output.contains("E032"),
-            "negative fixture must emit E032 for the missing exported docs, got:\n{output}"
-        );
-        assert!(
-            output.contains("`location-references`"),
-            "E032 must name the exported rule, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_negative_exported_generic_missing_param_emits_e033() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/negative/doc_lint/doc_exported_generic_missing_param.cddl",
-        );
-        assert_eq!(
-            code, 0,
-            "expected exit 0 (no errors), got {code}:\n{output}"
-        );
-        assert!(
-            output.contains("E033"),
-            "negative fixture must emit E033 for missing generic param, got:\n{output}"
-        );
-        assert!(
-            output.contains("`key`"),
-            "E033 must name the missing parameter, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_negative_file_missing_h1_emits_e030() {
-        let (code, output) =
-            run_doc_lint_cli("cddl/vectors/project/negative/doc_lint/doc_file_missing_h1.cddl");
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-        assert!(
-            output.contains("E030"),
-            "negative fixture must emit E030 for missing h1, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_negative_definition_h2_emits_e031() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/negative/doc_lint/doc_definition_h2_heading.cddl",
-        );
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-        assert!(
-            output.contains("E031"),
-            "negative fixture must emit E031 for h2-in-definition, got:\n{output}"
-        );
+    fn doc_lint_hyphenated_generic_parameters() {
+        for (description, expected_missing) in [
+            ("The `proof-type` parameter.", false),
+            ("The proof-type parameter.", false),
+            ("The `other-type` parameter.", true),
+            ("No parameter is described.", true),
+            ("The `proof-type-extra` parameter.", true),
+            ("The `other-proof-type` parameter.", true),
+            ("The `proof-type.extra` parameter.", true),
+            ("The `proof-type` parameter and `proof`.", false),
+        ] {
+            let source =
+                format!(";! ### proof\n;! {description}\nproof<proof-type> = proof-type\n");
+            let path = write_temp_file("hyphenated_generic.cddl", &source);
+            let compiled = check_file(&path).expect("compile fixture");
+            let report = cbork_cddl_compiler::check_doc_semantics(
+                &source,
+                &path,
+                &compiled.user_nodes,
+                &cbork_cddl_compiler::scan_doc_blocks(&source),
+                &cbork_cddl_compiler::DocSemanticsConfig::default(),
+            );
+            let missing = report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E033" && d.message.contains("`proof-type`"));
+            assert_eq!(
+                missing, expected_missing,
+                "{description}: {:?}",
+                report.diagnostics
+            );
+            let _unused = std::fs::remove_file(&path);
+        }
     }
 
     // Steps 6, 7, 8: doc-source safety validation, `rumdl` integration,
@@ -2207,539 +2217,76 @@ mod tests {
     // when rumdl actually performs heading-blank and MD023 fixes.
 
     #[test]
-    fn cli_doc_lint_fix_writes_modified_cddl_to_disk() {
-        let dir = std::env::temp_dir().join("cbork_doc_fix_cli");
+    fn doc_fix_preserves_definition_heading_levels() {
+        let dir = std::env::temp_dir().join(format!("cbork_doc_heading_{}", std::process::id()));
+        let _unused = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join(".rumdl.toml"), "[global]\nenable = [\"MD001\"]\n")
+            .expect("write config");
+        let path = dir.join("fixture.cddl");
+        std::fs::write(&path, ";! # Preamble\n\n;! ### Definition\nrule = 1\n")
+            .expect("write fixture");
+        let opts = LintRunOptions::from_flags_and_doc(0, DocLintOptions {
+            enable: true,
+            apply_fixes: true,
+            doc_internal: super::DocInternalPolicy::default(),
+        });
+        let compiled = check_file(&path).expect("compile fixture");
+        let first = super::run_doc_lint(&path, &compiled, &opts);
+        let fixed = std::fs::read_to_string(&path).expect("read fixed fixture");
+        assert!(fixed.contains(";! ### Definition"), "{fixed}");
+        assert!(!first.iter().any(|d| d.code == "E031"), "{first:?}");
+        let compiled = check_file(&path).expect("compile fixed fixture");
+        let second = super::run_doc_lint(&path, &compiled, &opts);
+        assert!(!second.iter().any(|d| d.code == "E031"), "{second:?}");
+        assert_eq!(fixed, std::fs::read_to_string(&path).expect("read again"));
+
+        std::fs::write(&path, ";! # Preamble\n\n;! ## Invalid\nrule = 1\n")
+            .expect("write invalid fixture");
+        let compiled = check_file(&path).expect("compile invalid fixture");
+        let invalid = super::run_doc_lint(&path, &compiled, &opts);
+        assert!(invalid.iter().any(|d| d.code == "E031"), "{invalid:?}");
+        let _unused = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_fix_rewrite_policy_and_idempotence() {
+        let dir = std::env::temp_dir().join(format!("cbork_doc_fix_policy_{}", std::process::id()));
         let _unused = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::write(
             dir.join(".rumdl.toml"),
             "[global]\ndisable = [\"MD001\", \"MD063\", \"MD013\", \"MD041\"]\n",
         )
-        .expect("write rumdl config");
-        let fixture = dir.join("fix_test.cddl");
-        std::fs::write(
-            &fixture,
-            concat!(
-                "\
-;! # Title
-;!
-;! Description
-",
-                "rule = 1   \t\n",
-            ),
-        )
-        .expect("write fixture");
+        .expect("write config");
+        let path = dir.join("fixture.cddl");
+        std::fs::write(&path, ";! # Title\n;! Description\nrule = 1\n").expect("write fixture");
+        let opts = LintRunOptions::from_flags_and_doc(FLAG_FAIL_ON_WARNINGS, DocLintOptions {
+            enable: true,
+            apply_fixes: true,
+            doc_internal: super::DocInternalPolicy::default(),
+        });
+        let compiled = check_file(&path).expect("compile fixture");
+        let first = super::run_doc_lint(&path, &compiled, &opts);
+        let notice = first
+            .iter()
+            .find(|d| d.code == "W035")
+            .expect("rewrite notice");
+        assert!(
+            notice.message.contains("--fail-on-warnings"),
+            "rewrite policy: {}",
+            notice.message
+        );
+        let fixed = std::fs::read(&path).expect("read fixed fixture");
+        let compiled = check_file(&path).expect("compile fixed fixture");
+        let second = super::run_doc_lint(&path, &compiled, &opts);
+        assert!(!second.iter().any(|d| d.code == "W035"), "{second:?}");
+        assert_eq!(fixed, std::fs::read(&path).expect("read fixture again"));
 
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .arg("--doc")
-            .arg("--fix")
-            .arg(&fixture)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork lint --doc --fix");
-        let combined = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-
+        std::fs::write(&path, ";! Missing title\nrule = 1\n").expect("write invalid fixture");
+        let result = lint_file(&path, &opts, FilePrintMode::SingleFile);
+        assert!(!result.ok, "unresolved documentation errors must fail");
         let _unused = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            combined.contains("W035"),
-            "--doc --fix must report W035 (written to disk), got:\n{combined}"
-        );
-        assert!(
-            !combined.contains("E035"),
-            "--doc --fix must not reject the fix with E035, got:\n{combined}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_fix_does_not_write_when_content_is_unchanged() {
-        let dir = std::env::temp_dir().join(format!("cbork_doc_fix_noop_{}", std::process::id()));
-        let _unused = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(dir.join(".rumdl.toml"), "[global]\ndisable = [\"all\"]\n")
-            .expect("write rumdl config");
-        let fixture = dir.join("noop.cddl");
-        let source = "\
-;! # Noop Fixture
-;! Already formatted documentation.
-rule = 1
-";
-        std::fs::write(&fixture, source).expect("write fixture");
-        let before_modified = std::fs::metadata(&fixture)
-            .expect("fixture metadata before")
-            .modified()
-            .expect("fixture mtime before");
-
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .arg("--doc")
-            .arg("--fix")
-            .arg(&fixture)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork lint --doc --fix");
-        let combined = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-        let after_modified = std::fs::metadata(&fixture)
-            .expect("fixture metadata after")
-            .modified()
-            .expect("fixture mtime after");
-        let after = std::fs::read_to_string(&fixture).expect("read fixture after");
-        let _unused = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            output.status.success(),
-            "cbork lint --doc --fix must succeed, got:\n{combined}"
-        );
-        assert!(
-            !combined.contains("W035"),
-            "no-op --doc --fix must not report a write, got:\n{combined}"
-        );
-        assert_eq!(after, source, "no-op --doc --fix must not change content");
-        assert_eq!(
-            after_modified, before_modified,
-            "no-op --doc --fix must not update file mtime"
-        );
-    }
-
-    // Step 12: remaining CLI integration tests.
-    //
-    // Tests below exercise the fixtures that exercise positive paths
-    // (fenced code blocks, valid file title), negative paths
-    // (trailing marker misuse W030), diagnostic position rendering,
-    // and `--doc --fix` CDDL source preservation.
-
-    #[test]
-    fn cli_doc_lint_positive_file_with_title_passes() {
-        let (code, output) =
-            run_doc_lint_cli("cddl/vectors/project/positive/doc_lint/doc_file_with_title.cddl");
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-        assert!(
-            !output.contains("E030"),
-            "file-with-title fixture must not emit E030, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_positive_fenced_cddl_block_passes() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/positive/doc_lint/doc_with_fenced_cddl_block.cddl",
-        );
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-    }
-
-    #[test]
-    fn cli_doc_lint_trailing_doc_marker_emits_w030() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/negative/doc_lint/trailing_doc_marker_misuse.cddl",
-        );
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-        assert!(
-            output.contains("W030"),
-            "trailing `;!` marker must emit W030, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_trailing_cbork_directive_marker_emits_w030() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/negative/doc_lint/trailing_cbork_directive_misuse.cddl",
-        );
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-        assert!(
-            output.contains("W030"),
-            "trailing `;@` marker must emit W030, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_trailing_include_marker_emits_w030() {
-        let (code, output) = run_doc_lint_cli(
-            "cddl/vectors/project/negative/doc_lint/trailing_include_directive_misuse.cddl",
-        );
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-        assert!(
-            output.contains("W030"),
-            "trailing `;#` marker must emit W030, got:\n{output}"
-        );
-    }
-
-    // Step 12: fix-preservation tests. These verify that `--doc --fix`
-    // preserves blank-line gaps between doc blocks and does not alter
-    // non-doc CDDL source.
-
-    #[test]
-    fn cli_doc_lint_fix_preserves_blank_line_gaps_between_blocks() {
-        let dir = std::env::temp_dir().join("cbork_doc_fix_gaps");
-        let _unused = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(
-            dir.join(".rumdl.toml"),
-            "[global]\ndisable = [\"MD001\", \"MD063\", \"MD013\", \"MD041\"]\n",
-        )
-        .expect("write rumdl config");
-        let fixture = dir.join("gaps.cddl");
-        std::fs::write(
-            &fixture,
-            "\
-;! # First block
-
-;! # Second block
-rule_a = 1
-
-;! # Third block
-rule_b = 2
-",
-        )
-        .expect("write fixture");
-
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .arg("--doc")
-            .arg("--fix")
-            .arg(&fixture)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork lint --doc --fix");
-        let combined = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-        // Must read the modified file BEFORE removing the temp dir.
-        let modified = std::fs::read_to_string(&fixture).expect("read modified fixture");
-        let _unused = std::fs::remove_dir_all(&dir);
-
-        assert!(combined.contains("W035"), "expected W035, got:\n{combined}");
-        // The CDDL rules themselves must not have changed.
-        assert!(
-            modified.contains("rule_a = 1"),
-            "rule_a must be preserved:\n{modified}"
-        );
-        assert!(
-            modified.contains("rule_b = 2"),
-            "rule_b must be preserved:\n{modified}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_fix_preserves_blank_doc_lines_within_block() {
-        // Feature 004 regression guard: blank `;!` doc lines inside a
-        // continuous doc block must survive `cbork lint --doc --fix`.
-        // Previously the reverse transform stripped them.
-        let dir = std::env::temp_dir().join("cbork_doc_fix_blank_doc_lines");
-        let _unused = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(
-            dir.join(".rumdl.toml"),
-            "[global]\ndisable = [\"MD001\", \"MD063\", \"MD013\", \"MD041\"]\n",
-        )
-        .expect("write rumdl config");
-        let fixture = dir.join("blank_doc.cddl");
-        std::fs::write(
-            &fixture,
-            concat!(
-                "\
-;! # Name Registration Payload v1
-;!
-;! ## Overview
-;!
-;! This file defines the v1 name-registration payload that is carried inside a blockchain transaction.
-;! The blockchain transaction wrapper itself is out of scope here.
-
-",
-                "rule = 1   \t\n",
-            ),
-        )
-        .expect("write fixture");
-
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .arg("--doc")
-            .arg("--fix")
-            .arg(&fixture)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork lint --doc --fix");
-        let combined = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-        // Must read the modified file BEFORE removing the temp dir.
-        let modified = std::fs::read_to_string(&fixture).expect("read modified fixture");
-        let _unused = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            combined.contains("W035"),
-            "--doc --fix must report W035 (wrote fixed CDDL to disk), got:\n{combined}"
-        );
-        assert!(
-            !combined.contains("E035"),
-            "--doc --fix must not reject the fix with E035, got:\n{combined}"
-        );
-        // The blank `;!` lines between the headings and the body must
-        // survive.
-        assert!(
-            modified.contains(
-                ";! # Name Registration Payload v1\n;!\n;! ## Overview\n;!\n;! This file defines"
-            ),
-            "blank `;!` lines between heading and body must survive --fix, got:\n{modified}"
-        );
-        // The CDDL rules themselves must not have changed.
-        assert!(
-            modified.contains("rule = 1"),
-            "rule = 1 must be preserved:\n{modified}"
-        );
-        // Triple blank lines must not appear: collapse_blank_doc_lines
-        // collapses runs of `;!` to a single `;!`.
-        assert!(
-            !modified.contains(";!\n;!\n;!\n"),
-            "must not contain three or more consecutive blank doc lines:\n{modified}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_fix_is_idempotent_for_nested_lists() {
-        let dir = std::env::temp_dir().join("cbork_doc_fix_idempotent_nested");
-        let _unused = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(
-            dir.join(".rumdl.toml"),
-            "[global]\ndisable = [\"MD001\", \"MD063\", \"MD013\", \"MD041\"]\n",
-        )
-        .expect("write rumdl config");
-        let fixture = dir.join("nested.cddl");
-        std::fs::write(
-            &fixture,
-            "\
-;! 3. For each recipient:
-;!    a. Derive the blinded recipient tag from the context hash and
-;!       recipient public key.
-;!    b. HPKE-seal the CEK to the recipient's public key using the
-;!       X-Wing KEM.
-;!    c. Store the 1120-byte encapsulation in unprotected header `-4`.
-;!    d. Store the 48-byte encrypted CEK as the recipient ciphertext.
-;!    e. Build HPKE-9-KE protected headers: `{1: 57, 4: tag}`.
-;! 4. Emit `[headers, ciphertext, [recipient1, ...]]`.
-
-rule = 1
-",
-        )
-        .expect("write fixture");
-
-        let run_fix = || {
-            let output = std::process::Command::new(env!("CARGO"))
-                .arg("run")
-                .arg("--quiet")
-                .arg("--bin")
-                .arg("cbork")
-                .arg("lint")
-                .arg("--doc")
-                .arg("--fix")
-                .arg(&fixture)
-                .arg("--no-banner")
-                .output()
-                .expect("run cbork lint --doc --fix");
-            let combined = String::from_utf8_lossy(&output.stdout).into_owned()
-                + &String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success(),
-                "cbork lint --doc --fix must succeed, got:\n{combined}"
-            );
-            combined
-        };
-
-        let first_output = run_fix();
-        let after_first = std::fs::read_to_string(&fixture).expect("read after first fix");
-        let second_output = run_fix();
-        let after_second = std::fs::read_to_string(&fixture).expect("read after second fix");
-        let third_output = run_fix();
-        let after_third = std::fs::read_to_string(&fixture).expect("read after third fix");
-        let _unused = std::fs::remove_dir_all(&dir);
-
-        for output in [&first_output, &second_output, &third_output] {
-            assert!(
-                !output.contains("MD077"),
-                "`--doc --fix` output must describe post-fix diagnostics, not fixed pre-fix MD077 warnings:\n{output}"
-            );
-        }
-
-        assert_eq!(
-            after_first, after_second,
-            "`--doc --fix` must be stable on the second run.\n\
-             after first:\n{after_first}\n---\nafter second:\n{after_second}"
-        );
-        assert_eq!(
-            after_second, after_third,
-            "`--doc --fix` must stay stable on later runs.\n\
-             after second:\n{after_second}\n---\nafter third:\n{after_third}"
-        );
-        assert!(
-            !after_first.contains("For each recipient: a."),
-            "sub-list marker `a.` must not be joined onto the parent line:\n{after_first}"
-        );
-        assert!(
-            !after_first.contains("recipient public key. b."),
-            "sub-list marker `b.` must not be joined onto its paragraph:\n{after_first}"
-        );
-        assert!(
-            after_first.contains(";!    recipient public key."),
-            "fixed continuation indentation must be preserved on rerun:\n{after_first}"
-        );
-        assert!(
-            !after_first.contains("X-Wing KEM. c."),
-            "sub-list marker `c.` must not be joined onto its paragraph:\n{after_first}"
-        );
-        assert!(
-            after_first.contains(";!    X-Wing KEM."),
-            "fixed continuation indentation must be preserved on rerun:\n{after_first}"
-        );
-        assert!(
-            !after_first.contains("header `-4`. d."),
-            "sub-list marker `d.` must not be joined onto its paragraph:\n{after_first}"
-        );
-        assert!(
-            !after_first.contains("recipient ciphertext. e."),
-            "sub-list marker `e.` must not be joined onto its paragraph:\n{after_first}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_fix_rechecks_exported_docs_with_fresh_line_numbers() {
-        let dir =
-            std::env::temp_dir().join(format!("cbork_doc_fix_fresh_lines_{}", std::process::id()));
-        let _unused = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(
-            dir.join(".rumdl.toml"),
-            "[global]\ndisable = [\"MD001\", \"MD063\", \"MD013\", \"MD041\"]\n",
-        )
-        .expect("write rumdl config");
-        let fixture = dir.join("fresh_lines.cddl");
-        std::fs::write(
-            &fixture,
-            "\
-;! # Fixture
-;! File docs.
-;@ CBORK: Library
-
-;! ### COSE_Encrypt0
-;! Documented exported generic definition.
-;!
-;! **`headers`** are the protected headers.
-;! **`payload`** is the plaintext model.
-;@ CBORK: Export
-COSE_Encrypt0<headers, payload> = [
-  headers,
-  payload: bstr,
-]
-",
-        )
-        .expect("write fixture");
-
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .arg("--doc")
-            .arg("--fix")
-            .arg(&fixture)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork lint --doc --fix");
-        let combined = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-        let _unused = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            output.status.success(),
-            "cbork lint --doc --fix must succeed, got:\n{combined}"
-        );
-        assert!(
-            combined.contains("W035"),
-            "--doc --fix must report that it wrote the file, got:\n{combined}"
-        );
-        assert!(
-            !combined.contains("E032"),
-            "post-fix diagnostics must use fresh compiled line numbers, got:\n{combined}"
-        );
-    }
-
-    #[test]
-    fn cli_doc_lint_fix_does_not_alter_non_doc_cddl_source() {
-        let dir = std::env::temp_dir().join("cbork_doc_fix_non_doc");
-        let _unused = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(
-            dir.join(".rumdl.toml"),
-            "[global]\ndisable = [\"MD001\", \"MD063\", \"MD013\", \"MD041\"]\n",
-        )
-        .expect("write rumdl config");
-        let fixture = dir.join("non_doc.cddl");
-        std::fs::write(
-            &fixture,
-            "\
-;@ CBORK: Library
-;@ CBORK: Export
-;! ### widget
-;! Public widget that does a thing.
-widget = {
-  name: tstr,
-  count: uint,
-}
-",
-        )
-        .expect("write fixture");
-
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .arg("--doc")
-            .arg("--fix")
-            .arg(&fixture)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork lint --doc --fix");
-        let combined = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-        // Must read the modified file BEFORE removing the temp dir.
-        let modified = std::fs::read_to_string(&fixture).expect("read modified fixture");
-        let _unused = std::fs::remove_dir_all(&dir);
-
-        assert!(combined.contains("W035"), "expected W035, got:\n{combined}");
-        // The CDDL rule body (multi-line) must be byte-for-byte identical.
-        assert!(
-            modified.contains("  name: tstr,"),
-            "CDDL source lines must be preserved:\n{modified}"
-        );
-        assert!(
-            modified.contains("  count: uint,"),
-            "CDDL source lines must be preserved:\n{modified}"
-        );
-        assert!(
-            modified.contains(";@ CBORK: Library"),
-            "`;@ CBORK: Library` must remain unchanged:\n{modified}"
-        );
     }
 
     #[test]
@@ -3031,255 +2578,6 @@ rule = 1
         );
     }
 
-    // CLI integration: a recursive `--doc --summary` run must
-    //   * print exactly one final summary line (the "Recursive lint summary:")
-    //   * print zero per-file `Summary:` lines for the items inside the directory
-    //   * preserve exit code semantics that fail on errors / --strict warnings
-    //
-    // The test drives the actual `cbork` binary through `cargo run`, the
-    // same pattern the existing `cli_doc_lint_*` tests use, so it sees
-    // the real stdout without any test-only stdout capture shim.
-
-    fn run_lint_cli(
-        rel: &str,
-        extra_args: &[&str],
-    ) -> (i32, String) {
-        let path = repo_root().join(rel);
-        let mut command = std::process::Command::new(env!("CARGO"));
-        command
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("lint")
-            .args(extra_args)
-            .arg("--no-banner")
-            .arg(&path);
-        let output = command.output().expect("run cbork lint");
-        let exit_code = output.status.code().unwrap_or(-1);
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        (exit_code, combined)
-    }
-
-    #[test]
-    fn cli_recursive_lint_summary_is_single_line() {
-        let (code, output) = run_lint_cli("cddl/vectors/project/semantic-errors", &[
-            "--recursive",
-            "--summary",
-        ]);
-        assert_eq!(
-            code, 1,
-            "semantic-errors fixtures contain errors, exit must be 1, got {code}:\n{output}"
-        );
-        let summary_lines: Vec<_> = output
-            .lines()
-            .filter(|line| line.starts_with("Summary:"))
-            .collect();
-        assert_eq!(
-            summary_lines.len(),
-            0,
-            "recursive --summary must not emit any per-file Summary: lines, got:\n{output}"
-        );
-        let recursive_count = output
-            .lines()
-            .filter(|line| line.contains("Recursive lint summary:"))
-            .count();
-        assert_eq!(
-            recursive_count, 1,
-            "exactly one final Recursive lint summary: line is required, got {recursive_count}:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_recursive_doc_lint_summary_is_single_line() {
-        let (code, output) = run_lint_cli("cddl/vectors/project/positive/doc_lint", &[
-            "--recursive",
-            "--doc",
-            "--summary",
-        ]);
-        assert_eq!(
-            code, 0,
-            "positive doc_lint fixtures pass under --doc, exit must be 0, got {code}:\n{output}"
-        );
-        let per_file_count = output
-            .lines()
-            .filter(|line| line.starts_with("Summary:"))
-            .count();
-        assert_eq!(
-            per_file_count, 0,
-            "recursive --doc --summary must not emit any per-file Summary: lines, got:\n{output}"
-        );
-        let recursive_count = output
-            .lines()
-            .filter(|line| line.contains("Recursive lint summary:"))
-            .count();
-        assert_eq!(
-            recursive_count, 1,
-            "exactly one final Recursive lint summary: line is required, got {recursive_count}:\n{output}"
-        );
-    }
-
-    // `--no-fail` is a global CLI switch (plans/plan-006-no-fail.md) that
-    // forces the process exit code to 0 even when a subcommand would
-    // normally report a failure. It must not suppress diagnostics or
-    // change the visible command output.
-
-    fn run_cbork(args: &[&str]) -> (i32, String) {
-        let output = std::process::Command::new(env!("CARGO"))
-            .arg("run")
-            .arg("--quiet")
-            .arg("--bin")
-            .arg("cbork")
-            .arg("--")
-            .args(args)
-            .arg("--no-banner")
-            .output()
-            .expect("run cbork");
-        let exit_code = output.status.code().unwrap_or(-1);
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        (exit_code, combined)
-    }
-
-    fn write_no_fail_cddl(
-        name: &str,
-        content: &str,
-    ) -> PathBuf {
-        let dir = std::env::temp_dir().join("cbork_no_fail_test");
-        std::fs::create_dir_all(&dir).expect("temp no-fail dir should exist");
-        let path = dir.join(name);
-        std::fs::write(&path, content).expect("temp no-fail file should be written");
-        path
-    }
-
-    #[test]
-    fn cli_without_no_fail_still_returns_nonzero_for_syntax_error() {
-        let path = write_no_fail_cddl("no_fail_syntax.cddl", "totally = invalid ) cddl syntax\n");
-        let (code, output) = run_cbork(&["lint", path.to_str().expect("utf-8 path")]);
-        assert_ne!(
-            code, 0,
-            "lint of a broken file without --no-fail must be non-zero, got {code}:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_no_fail_lint_returns_zero_for_syntax_error() {
-        let path = write_no_fail_cddl(
-            "no_fail_syntax_ok.cddl",
-            "totally = invalid ) cddl syntax\n",
-        );
-        let (code, output) = run_cbork(&["--no-fail", "lint", path.to_str().expect("utf-8 path")]);
-        assert_eq!(
-            code, 0,
-            "--no-fail lint of a broken file must still exit 0, got {code}:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_no_fail_preserves_lint_diagnostics() {
-        let path = write_no_fail_cddl("no_fail_diag.cddl", "totally = invalid ) cddl syntax\n");
-        let (code, output) = run_cbork(&["--no-fail", "lint", path.to_str().expect("utf-8 path")]);
-        assert_eq!(code, 0, "expected exit 0, got {code}:\n{output}");
-        assert!(
-            output.contains("syntax error"),
-            "--no-fail must still print the syntax error diagnostic, got:\n{output}"
-        );
-        assert!(
-            output.contains("expected EOI"),
-            "--no-fail must still include the parser detail, got:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_no_fail_unknown_why_code_returns_zero() {
-        let (code, output) = run_cbork(&["--no-fail", "why", "Z9999"]);
-        assert_eq!(
-            code, 0,
-            "--no-fail why for an unknown code must exit 0, got {code}:\n{output}"
-        );
-        assert!(
-            output.contains("unknown diagnostic code"),
-            "--no-fail must still print the unknown-code message, got:\n{output}"
-        );
-
-        let (code, output) = run_cbork(&["why", "Z9999"]);
-        assert_ne!(
-            code, 0,
-            "why for an unknown code without --no-fail must be non-zero, got {code}:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_agent_skills_check_empty_fails() {
-        let dest =
-            std::env::temp_dir().join(format!("cbork_agent_skills_empty_{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dest));
-        let (code, output) = run_cbork(&[
-            "agent-skills",
-            "--check",
-            dest.to_str().expect("utf-8 temp path"),
-        ]);
-        assert_ne!(
-            code, 0,
-            "--check on an empty dir must be non-zero, got {code}:\n{output}"
-        );
-        assert!(
-            output.contains("differ") || output.contains("false"),
-            "output should indicate failure state:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_agent_skills_check_no_fail_returns_zero() {
-        let dest =
-            std::env::temp_dir().join(format!("cbork_agent_skills_nf_{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dest));
-        let (code, output) = run_cbork(&[
-            "--no-fail",
-            "agent-skills",
-            "--check",
-            dest.to_str().expect("utf-8 temp path"),
-        ]);
-        assert_eq!(
-            code, 0,
-            "--no-fail --check on stale must exit 0, got {code}:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_agent_skills_install_then_check_passes() {
-        let dest =
-            std::env::temp_dir().join(format!("cbork_agent_skills_install_{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dest));
-
-        let dest_str = dest.to_str().expect("utf-8 temp path");
-        let (code, output) = run_cbork(&["agent-skills", dest_str]);
-        assert_eq!(code, 0, "install must succeed, got {code}:\n{output}");
-
-        let (code, output) = run_cbork(&["agent-skills", "--check", dest_str]);
-        assert_eq!(
-            code, 0,
-            "--check after install must succeed, got {code}:\n{output}"
-        );
-    }
-
-    #[test]
-    fn cli_agent_skills_overwrite_works() {
-        let dest =
-            std::env::temp_dir().join(format!("cbork_agent_skills_ow_{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dest));
-
-        let dest_str = dest.to_str().expect("utf-8 temp path");
-        // First install normally
-        let (code, _) = run_cbork(&["agent-skills", dest_str]);
-        assert_eq!(code, 0, "first install must succeed");
-
-        // Overwrite (should succeed since files are identical)
-        let (code, _) = run_cbork(&["agent-skills", "--overwrite", dest_str]);
-        assert_eq!(code, 0, "--overwrite after install must succeed");
-    }
-
     // Plan 002 — recursive discovery honors ignore files.
     //
     // These tests build a temp tree that mirrors the fixture layout in
@@ -3539,177 +2837,6 @@ rule = 1
         assert!(
             !ok,
             "explicit ignored file should still be linted and report its parse error"
-        );
-    }
-
-    // Plan 016 — `cbork decode` CLI tests covering the schema-free decode
-    // mode and the opt-in `--try-cbor-bstr` flag.
-
-    /// Build a temporary CBOR file from a byte vector and return the path.
-    fn write_temp_cbor(
-        name: &str,
-        bytes: &[u8],
-    ) -> PathBuf {
-        let dir = std::env::temp_dir().join("cbork_decode_cli_test");
-        std::fs::create_dir_all(&dir).expect("temp decode-cli dir should exist");
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).expect("temp cbor file should be written");
-        path
-    }
-
-    /// `cbork decode` without any flag must render a CBOR byte string as
-    /// `h'...'` exactly as before plan 016 (the flag must be the only
-    /// behavior change).
-    #[test]
-    fn cli_decode_plain_byte_string_keeps_raw_h_literal() {
-        // A top-level byte string `h'a1 01 26'` is encoded as `0x43` (a
-        // byte string of length 3) followed by the bytes `a1 01 26`.
-        let bytes = [0x43, 0xA1, 0x01, 0x26];
-        let path = write_temp_cbor("decode_plain.cbor", &bytes);
-        let (code, output) =
-            run_cbork(&["decode", "--no-color", path.to_str().expect("utf-8 path")]);
-        assert_eq!(code, 0, "decode must succeed, got {code}:\n{output}");
-        assert!(
-            output.contains("h'a1 01 26'"),
-            "plain decode must keep the raw byte string:\n{output}"
-        );
-    }
-
-    /// `cbork decode --try-cbor-bstr` must expand byte strings that parse
-    /// as CBOR into the EDN-literals draft's `<<...>>` wrapper.
-    #[test]
-    fn cli_decode_try_cbor_bstr_expands_inner_cbor() {
-        // `{"protected": h'a10126', "unprotected": {}}` — a COSE-like map.
-        // Each text string carries its own length prefix in CBOR.
-        let mut bytes = vec![0xA2];
-        // key: text string of 9 bytes "protected"
-        bytes.push(0x69);
-        bytes.extend_from_slice(b"protected");
-        // value: byte string of 3 bytes
-        bytes.extend_from_slice(&[0x43, 0xA1, 0x01, 0x26]);
-        // key: text string of 11 bytes "unprotected"
-        bytes.push(0x6B);
-        bytes.extend_from_slice(b"unprotected");
-        // value: empty map
-        bytes.push(0xA0);
-        let path = write_temp_cbor("decode_try_cbor.cbor", &bytes);
-        let (code, output) = run_cbork(&[
-            "decode",
-            "--no-color",
-            "--try-cbor-bstr",
-            path.to_str().expect("utf-8 path"),
-        ]);
-        assert_eq!(code, 0, "decode must succeed, got {code}:\n{output}");
-        assert!(
-            output.contains("<<"),
-            "try-cbor-bstr must emit `<<` wrapper:\n{output}"
-        );
-        assert!(
-            output.contains(">>"),
-            "try-cbor-bstr must emit `>>` wrapper:\n{output}"
-        );
-        assert!(
-            output.contains("1: -7"),
-            "try-cbor-bstr must expose the decoded value:\n{output}"
-        );
-        // The raw byte-string form is replaced.
-        assert!(
-            !output.contains("h'a1 01 26'"),
-            "raw bytes must not appear once expanded:\n{output}"
-        );
-    }
-
-    /// `cbork decode --try-cbor-bstr` must keep empty byte strings as
-    /// `h''` because empty embedded sequences are reserved for explicit
-    /// `.cborseq`/`.prefpseq`/`.dtrmseq` schema contexts.
-    #[test]
-    fn cli_decode_try_cbor_bstr_keeps_empty_byte_string() {
-        // `0x40` is the empty byte string.
-        let path = write_temp_cbor("decode_try_empty.cbor", &[0x40]);
-        let (code, output) = run_cbork(&[
-            "decode",
-            "--no-color",
-            "--try-cbor-bstr",
-            path.to_str().expect("utf-8 path"),
-        ]);
-        assert_eq!(code, 0, "decode must succeed, got {code}:\n{output}");
-        assert!(
-            output.contains("h''"),
-            "empty byte string must stay raw under try-cbor-bstr:\n{output}"
-        );
-        assert!(
-            !output.contains("<<"),
-            "empty byte string must not produce a wrapper:\n{output}"
-        );
-    }
-
-    /// `cbork decode --try-cbor-bstr` must keep non-CBOR bytes raw without
-    /// emitting a warning.
-    #[test]
-    fn cli_decode_try_cbor_bstr_keeps_non_cbor_bytes_raw() {
-        // `0x43 0xFF 0xFF 0xFF` is a 3-byte string whose bytes are not
-        // a valid CBOR item.
-        let path = write_temp_cbor("decode_try_invalid.cbor", &[0x43, 0xFF, 0xFF, 0xFF]);
-        let (code, output) = run_cbork(&[
-            "decode",
-            "--no-color",
-            "--try-cbor-bstr",
-            path.to_str().expect("utf-8 path"),
-        ]);
-        assert_eq!(code, 0, "decode must succeed, got {code}:\n{output}");
-        assert!(
-            output.contains("h'ff ff ff'"),
-            "non-CBOR bytes must stay raw under try-cbor-bstr:\n{output}"
-        );
-    }
-
-    // Plan 017 regression — the exact reproduction command from the
-    // plan. The dntls ML-KEM-768-X25519 public-key vector must
-    // validate as bytes against the ABNF grammar declared in
-    // dntls-cose-defs.cddl. We use the detailed dump so the
-    // CDN-comment breakdown is exercised end-to-end.
-    #[test]
-    #[ignore = "requires the ephemeral test/ directory (dntls-core fixtures); not stable repo data and would embed proprietary dntls types"]
-    fn cli_validate_dntls_mlkem768_x25519_public_key_succeeds() {
-        let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap()
-            .to_path_buf();
-        let schema = workspace.join("test/dntls-core/doc/dntls-cose-defs.cddl");
-        let vector = workspace.join("test/dntls-core/vectors/mlkem768_public.cbor");
-        let (code, output) = run_cbork(&[
-            "--color=never",
-            "validate",
-            "--type=Cose-Public-Key-mlkem768-x25519-dntls",
-            "--detailed",
-            schema.to_str().expect("utf-8 path"),
-            vector.to_str().expect("utf-8 path"),
-        ]);
-        assert_eq!(
-            code, 0,
-            "reproduction command must succeed, got {code}:\n{output}"
-        );
-        assert!(
-            output.contains(": OK"),
-            "reproduction must report a successful match:\n{output}"
-        );
-        // The detailed dump must include the CDN comment breakdown.
-        assert!(
-            output.contains("// ABNF:"),
-            "detailed dump must include the ABNF comment breakdown:\n{output}"
-        );
-        assert!(
-            output.contains("ml-kem-768-x25519-public-key"),
-            "comment breakdown must include the start rule:\n{output}"
-        );
-        assert!(
-            output.contains("ml-kem-768-public-key"),
-            "comment breakdown must include the 1184-byte child rule:\n{output}"
-        );
-        assert!(
-            output.contains("x25519-public-key"),
-            "comment breakdown must include the 32-byte child rule:\n{output}"
         );
     }
 }

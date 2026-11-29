@@ -1,17 +1,6 @@
 # cargo-deny configuration for the cbork workspace.
 #
-# This file is consumed by `cargo deny check` via the moon `license-check`
-# and `license-advisories` tasks, which are part of the per-crate `ci` task
-# and run in CI under the Docker-pinned `cargo-deny`.
-#
-# The canonical CI command is:
-#
-#     just fix-ci
-#
-# or, to run just the license portions:
-#
-#     moon run :ci     # includes license-check + license-advisories
-#     moon run :fix    # formatting only
+# CI runs `cargo deny --locked check licenses bans` through `kizz build ci`.
 #
 # Workspace license policy (see plans/license-plan.md, Phase 1):
 #

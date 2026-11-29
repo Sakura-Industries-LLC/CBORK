@@ -415,33 +415,6 @@ fn generic_import_retains_private_helper_closure_vector() {
 }
 
 #[test]
-fn plain_vs_generic_collision_unreferenced_generic_vector() {
-    // Step 5.8 regression: a consumer's strong local plain rule
-    // must not collide with an unreferenced weak imported generic
-    // helper that the cherry-picked `from` clause selected but
-    // the consumer never instantiates.  The reachability pruner
-    // drops the generic helper before the collision detector runs.
-    let result = std::process::Command::new(env!("CARGO"))
-        .args([
-            "run",
-            "-q",
-            "-p",
-            "cbork",
-            "--",
-            "lint",
-            "cddl/vectors/project/positive/plain_vs_generic_collision_unreferenced_generic.cddl",
-        ])
-        .current_dir(repo_root())
-        .status()
-        .expect("lint invocation");
-    assert!(
-        result.success(),
-        "unreferenced weak imported generic helper must not collide with strong local plain rule; \
-         the lint should exit successfully"
-    );
-}
-
-#[test]
 fn same_origin_import_convergence_vector() {
     // Step 5.9 regression: importing the same helper file through
     // two paths that resolve to the same canonical file must not
@@ -1214,36 +1187,6 @@ fn bug_011_non_library_import_emits_w007_vector() {
         "BUG-011 regression: W003 must fire for a non-exported reference from a non-library include; got: {:#?}",
         include_compiled.warnings
     );
-
-    // `cbork lint --strict` must treat W007 as a failure (the
-    // exit code is non-zero), so the integration test runs the
-    // binary on the import fixture to assert the strict-mode
-    // signal is preserved.
-    let binary = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("cbork")))
-        .or_else(|| {
-            let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            Some(manifest_dir.join("../../target/release/cbork"))
-        });
-    if let Some(bin) = binary.filter(|p| p.exists()) {
-        let output = std::process::Command::new(&bin)
-            .arg("lint")
-            .arg("--strict")
-            .arg(
-                repo_root()
-                    .join("cddl/vectors/project/semantic-errors/import_non_library_warns.cddl"),
-            )
-            .output();
-        if let Ok(out) = output {
-            assert!(
-                !out.status.success(),
-                "BUG-011 regression: strict mode must treat the W007 warning as a failure; status: {:?}, stderr: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
 }
 
 #[test]

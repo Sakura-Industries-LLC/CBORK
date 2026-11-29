@@ -9,12 +9,14 @@ BIN=${CBORK_BIN:-"$ROOT/target/release/cbork"}
 mapfile -d '' schemas < <(
     find "$ROOT" \
         -path "$ROOT/.git" -prune -o \
+        -path "$ROOT/.cache/kizz" -prune -o \
         -path "$ROOT/target" -prune -o \
         -path "$ROOT/tmp" -prune -o \
         -path "$ROOT/test" -prune -o \
         -path "$ROOT/plans" -prune -o \
         -path "$ROOT/cddl/vectors/project/negative" -prune -o \
         -path "$ROOT/cddl/vectors/project/semantic-errors" -prune -o \
+        -path "$ROOT/scripts/fixtures/cli-e2e" -prune -o \
         -path "$ROOT/cddl/vectors/project/bugs" -prune -o \
         -type f -name '*.cddl' -print0 | sort -z
 )

@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cddl/vectors/project/map-key")
+    PathBuf::from("../../cddl/vectors/project/map-key")
 }
 
 fn schema_files(dir: &Path) -> Vec<PathBuf> {

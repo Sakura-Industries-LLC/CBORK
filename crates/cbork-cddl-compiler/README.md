@@ -9,14 +9,11 @@ It takes the AST produced by `cbork-cddl-parser`, resolves named rules, generics
 group/array/group-to-choice augmentation, postlude primitives, and `import` / `include` directives,
 then runs a semantic fixed-point pass that:
 
-* evaluates control operators (the full RFC 8610 / RFC 9165 set plus the
-  unofficial CBOR-ecosystem annotations `.x-enc`, `.x-hash`, `.x-compressed`,
-  `.x-brotli`/`.x-zstd`/`.x-gzip`/`.x-deflate`)
+* evaluates control operators (the full RFC 8610 / RFC 9165 set plus the unofficial CBOR-ecosystem annotations `.x-enc`, `.x-hash`,
+  `.x-compressed`, `.x-brotli`/`.x-zstd`/`.x-gzip`/`.x-deflate`)
 * validates `.within` and `.and` subtyping
-* recognizes the `;@ CBORK: Library` / `;@ CBORK: Export` / `;@ CBORK: Extern`
-  first-party compiler directives
-* emits a `CompiledCDDL` ready for the `cbork` CLI's lint, render, and validate
-  commands
+* recognizes the `;@ CBORK: Library` / `;@ CBORK: Export` / `;@ CBORK: Extern` first-party compiler directives
+* emits a `CompiledCDDL` ready for the `cbork` CLI's lint, render, and validate commands
 
 It also embeds a markdown-lint pass (`doc_lint`) that surfaces `;@`-directive hygiene
 and `rumdl` diagnostics back through the same `Diagnostic` channel.

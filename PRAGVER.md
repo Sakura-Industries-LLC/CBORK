@@ -33,16 +33,19 @@ This is a technical impossibility for several fundamental reasons:
    If your code modifies an internal execution timing, fixes an undocumented bug that a downstream user was relying on,
    or updates a diagnostic error string, you have introduced a breaking change.
    It is mathematically impossible to track every infinite permutation of downstream environments.
+
 2. **The "API vs. Toolchain" Lie:** Maintainers regularly push `0.0.1` patches that leave the public API untouched but drop support
    for a compiler version or upgrade a build-tool dependency.
    The API didn't change, but your CI pipeline is broken.
    SemVer ignores the entire developer environment.
+
 3. **The Lifecycle Trap:** SemVer forces software into an artificial binary state:
    chaotic instability (`v0.x`) or complete architectural calcification (`v1.x`).
    Moving from `v1` to `v2` requires a massive,
    high-risk "cold drop" that splits communities and introduces an ongoing dual-maintenance tax on creators.
    Or alternatively people work AROUND this by creating fake versions like v1.99.xxx to signal
    (we are building V2 up here) which itself is NOT SemVer.
+
 4. **It is only for libraries:** SemVer defines a "public API" and says the version number describes changes to that API.
    Nothing else.
    Not applications with a frontend.
@@ -63,6 +66,7 @@ This is a technical impossibility for several fundamental reasons:
    If the UI was remade, that release is big.
    If the toolchain bumped, that release carries structural weight.
    The maintainer makes a holistic judgment.
+
 5. **Public does not mean used:** An API can break a public function that 0.01% of users touch, and SemVer demands a MAJOR bump.
    If you bump MAJOR, 99.99% of users see a compatibility warning for something that does not affect them.
    If you bump PATCH, the 0.01% get broken without warning.

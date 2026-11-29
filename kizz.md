@@ -1,0 +1,162 @@
+# Kizz build and checks
+
+Run these commands from the repository root on x86-64 Linux with Kizz 0.0.1 or later on your path.
+
+GitHub CI installs tools from `mise.toml`.
+In the development container, Kizz checks those pins against `/toolchain/mise.toml` without installing anything.
+
+| Command | Work |
+| --- | --- |
+| `kizz build build` | Build the native release CLI at `target/kizz/release/cbork`. |
+| `kizz build release` | Build the five GitHub release targets listed in the [CLI build tasks](crates/cbork/kizz.md). |
+| `kizz build ci` | Check formatting, spelling, lints, dependency licenses and bans, tests, and CLI behavior. |
+| `kizz build fix` | Apply available Rust and Markdown fixes. |
+| `kizz build fix+ci` | Apply available fixes and run the remaining CI checks. |
+| `kizz run fix-ci` | Run `kizz build fix+ci` in the development environment. |
+| `kizz run why` | Show why each command in the most recent development build ran or was cached. |
+
+Use `kizz build ci+release` to run the host checks and compile the release matrix in one build.
+
+Install the workspace Rust toolchain, a host C compiler, and `make`.
+For `ci`, install Clippy, cargo-nextest, cargo-deny 0.20.2 or later, rumdl, and cspell.
+Both `ci` and `fix` use nightly rustfmt for the workspace's formatting options.
+
+## Synchronize tool pins
+
+In the development container, `ci` reports every mismatched pin and every tool missing from `/toolchain/mise.toml`.
+The `fix` target updates only versions of tools declared in both files and still fails for unvendored tools.
+Outside the container, or without the image manifest, the task does nothing.
+
+```starlark ci fix name=sync-mise cache=never
+load("scripts/kizz/common.star", "command")
+
+env.inherit("SAKURA_DEV_WORKSPACE")
+mode = "fix" if "fix" in task.selected else "check"
+command("python3", "scripts/sync-mise.py", mode, untraced = True)
+```
+
+## Fix and check in the development environment
+
+Both launchers require Kizz 0.0.2 or later and run without tracing or caching.
+They run directly when `SAKURA_DEV_WORKSPACE=1`.
+Otherwise, Podman runs the command in `sakura-dev-tools:latest` with the worktree mounted at `/repo`.
+The repository bind mount exposes the Git-ignored `.cache/kizz/container` to the container.
+Container builds use that directory and a stable hostname so later runs can reuse the cache.
+Direct builds use the `fix-ci` subdirectory of the caller's Kizz cache to give the nested build its own lock.
+Set `CONTAINER_RUNTIME` or `DEVTOOLS_IMAGE` to override those defaults.
+The launcher reads these settings from the environment and falls back to the repository's `.env` file.
+
+```starlark name=fix-ci cache=never
+load("scripts/kizz/container.star", "run_dev_kizz")
+
+run_dev_kizz("build", "fix+ci")
+```
+
+## Explain the most recent development build
+
+`kizz run why` reads the same cache as `kizz run fix-ci`.
+Use `kizz run why -- --cached=false` to show only tasks that ran a command.
+
+```starlark name=why cache=never
+load("scripts/kizz/container.star", "run_dev_kizz")
+
+run_dev_kizz("why", task.args)
+```
+
+## Rust formatting
+
+```starlark ci fix name=rust-format
+load("scripts/kizz/rust.star", "cargo")
+
+mode = [] if "fix" in task.selected else ["--check"]
+cargo("+nightly", "fmt", "--all", mode)
+```
+
+## Rust lints
+
+Cargo steps track workspace inputs, `Cargo.lock`, and build artifacts.
+They ignore Cargo's registry cache, global cache bookkeeping, and generated compiler state.
+
+```starlark ci fix name=clippy
+load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
+
+options = ["--workspace", "--all-targets", "--locked", "--release", "--target-dir", TARGET_DIR]
+if "fix" in task.selected:
+    # A bind-mounted Git worktree can point to metadata outside the container.
+    cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", options)
+    cargo("+nightly", "fmt", "--all")
+cargo("clippy", options, "--", "-D", "warnings")
+```
+
+## Markdown
+
+```starlark ci fix name=markdown
+load("scripts/kizz/common.star", "command")
+
+mode = ["--fix"] if "fix" in task.selected else []
+command("rumdl", "check", "--no-cache", mode, ".")
+```
+
+## Spelling
+
+```starlark ci name=spelling
+load("scripts/kizz/common.star", "command")
+
+command("cspell", "lint", "--config", "cspell.json", "--no-progress", ".")
+```
+
+## Dependency licenses and bans
+
+```starlark ci name=dependency-policy
+load("scripts/kizz/rust.star", "cargo")
+
+# Podman regenerates /etc/hosts on each run. Cargo.lock pins the packages checked here.
+cargo("deny", "--locked", "check", "licenses", "bans", ignore = ["/etc/hosts"])
+```
+
+## Rust tests
+
+Nextest uses a separate target directory so its test build cannot replace the CLI executable used by the smoke checks.
+
+```starlark ci name=rust-tests
+load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
+
+cargo("nextest", "run", "--workspace", "--release", "--locked", "--target-dir", TARGET_DIR + "/tests")
+```
+
+## Native CLI
+
+```starlark build ci name=native
+load("scripts/kizz/rust.star", "build_native", "check_cli")
+
+if "ci" in task.selected:
+    check_cli()
+else:
+    build_native()
+```
+
+## Trigger a GitHub release
+
+Run `kizz run release` from the committed checkout you want to publish.
+The task reads the `cbork` crate version, creates `v<version>`, and pushes only that tag to `origin`.
+The tag triggers the [GitHub release workflow](.github/workflows/release.yml).
+If the push fails, rerun the task from the same commit.
+The task refuses to move a tag that already points to another commit.
+
+```starlark name=release cache=never
+load("scripts/kizz/release.star", "publish_tag")
+
+publish_tag()
+```
+
+## Remove a failed release tag
+
+Run `kizz run unrelease` before changing the crate version to remove its release tag from `origin` and the local checkout.
+The task refuses to delete mismatched local and remote tags.
+It does not delete a published GitHub release or its artifacts.
+
+```starlark name=unrelease cache=never
+load("scripts/kizz/release.star", "remove_tag")
+
+remove_tag()
+```

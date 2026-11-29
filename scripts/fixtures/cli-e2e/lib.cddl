@@ -1,0 +1,2 @@
+wrapper<t> = [ t ]
+value = tstr

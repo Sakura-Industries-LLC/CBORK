@@ -58,6 +58,118 @@ thread_local! {
     static CURRENT_EMBEDDED_CBOR_HINTS: RefCell<Vec<EmbeddedCborHint>> = const { RefCell::new(Vec::new()) };
     static CURRENT_SERIALIZATION_FLOOR: RefCell<Option<u8>> =
         const { RefCell::new(None) };
+    static MAP_REPLAYS: RefCell<Vec<MapReplay>> = const { RefCell::new(Vec::new()) };
+    static MAP_REPLAY_BUDGET: RefCell<(usize, bool)> = const { RefCell::new((0, false)) };
+    static BROTLI_BUDGET: RefCell<BrotliBudget> = RefCell::new(BrotliBudget::default());
+}
+
+/// Maximum map attempts across an entire document, including nested maps.
+const MAP_REPLAY_LIMIT: usize = 16_384;
+
+/// Shared Brotli accounting for the entire outer validation.
+struct BrotliBudget {
+    /// Remaining compressed input, output and decoder calls.
+    input: usize,
+    /// Remaining decompressed bytes.
+    output: usize,
+    /// Remaining decoder calls.
+    steps: usize,
+    /// Active nested decoders and maximum depth.
+    depth: usize,
+    /// Maximum active decoders.
+    max_depth: usize,
+    /// Sticky exhaustion, including discarded alternatives.
+    exhausted: bool,
+}
+
+impl Default for BrotliBudget {
+    fn default() -> Self {
+        Self {
+            input: 16 * 1024 * 1024,
+            output: 16 * 1024 * 1024,
+            steps: 16_384,
+            depth: 0,
+            max_depth: 32,
+            exhausted: false,
+        }
+    }
+}
+
+/// Charge one map attempt, recording exhaustion for the document result.
+fn charge_map_replay() -> bool {
+    MAP_REPLAY_BUDGET.with_borrow_mut(|budget| {
+        if budget.0 == 0 {
+            budget.1 = true;
+            false
+        } else {
+            budget.0 -= 1;
+            true
+        }
+    })
+}
+
+/// Decisions made while replaying one map's alternatives.
+#[derive(Default)]
+struct MapReplay {
+    /// Selected alternative and number of alternatives at each decision.
+    choices: Vec<(usize, usize)>,
+    /// Next decision visited in the current replay.
+    cursor: usize,
+    /// Original offsets, in semantic order or validated deterministic wire order.
+    key_offsets: Vec<usize>,
+    /// Whether offsets retain deterministic wire order rather than semantic order.
+    wire_order: bool,
+    /// Identity of the map whose offsets are indexed.
+    entries_address: usize,
+    /// Literal-key candidates are independent of validation context.
+    literal_candidates: HashMap<String, Vec<usize>>,
+    /// Context-independent primitive compatibility probes, keyed by schema and value
+    /// identity.
+    primitive_compatibility: HashMap<(usize, usize, Option<u8>), bool>,
+    /// Complete candidate sets for context-independent key predicates.
+    key_candidates: HashMap<(usize, Option<u8>), Vec<usize>>,
+}
+
+/// Select the alternative for the current replay.
+fn map_choice(count: usize) -> usize {
+    MAP_REPLAYS.with_borrow_mut(|stack| {
+        let Some(replay) = stack.last_mut() else {
+            return 0;
+        };
+        let cursor = replay.cursor;
+        replay.cursor += 1;
+        let choice = if cursor == replay.choices.len() {
+            replay.choices.push((0, count));
+            replay.choices.last_mut()
+        } else {
+            replay.choices.get_mut(cursor)
+        };
+        if let Some(choice) = choice {
+            choice.1 = count;
+            choice.0
+        } else {
+            0
+        }
+    })
+}
+
+/// Advance the deepest remaining decision for another attempt.
+fn advance_map_replay() -> bool {
+    MAP_REPLAYS.with_borrow_mut(|stack| {
+        let Some(replay) = stack.last_mut() else {
+            return false;
+        };
+        replay.choices.truncate(replay.cursor);
+        while let Some((choice, count)) = replay.choices.last_mut() {
+            if *choice + 1 < *count {
+                *choice += 1;
+                replay.cursor = 0;
+                return true;
+            }
+            replay.choices.pop();
+        }
+        false
+    })
 }
 
 /// Schema annotation captured during validation for later rendering.
@@ -283,6 +395,20 @@ pub fn exec(
         return true;
     }
 
+    if issues.iter().any(|issue| issue.inconclusive) {
+        print_validation_failure(
+            schema_path,
+            &input_path,
+            &document,
+            &schema_notes,
+            &embedded_hints,
+            &issues,
+            &validation_warnings,
+            force_no_color,
+        );
+        return false;
+    }
+
     if fails {
         if detailed {
             print_validation_failure(
@@ -395,6 +521,8 @@ struct ValidationIssue {
     found: String,
     /// Optional extra context.
     message: Option<String>,
+    /// Whether validation stopped without establishing a mismatch.
+    inconclusive: bool,
 }
 
 impl ValidationIssue {
@@ -410,6 +538,7 @@ impl ValidationIssue {
             expected: expected.into(),
             found: found.into(),
             message: message.into(),
+            inconclusive: false,
         }
     }
 }
@@ -463,9 +592,58 @@ fn validate_document(
     root_name: &str,
     document: &Document,
 ) -> Vec<ValidationIssue> {
+    validate_document_with_map_limit(compiled, definitions, root_name, document, MAP_REPLAY_LIMIT)
+}
+
+/// Validate with a shared limit on map replay attempts.
+fn validate_document_with_map_limit(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    root_name: &str,
+    document: &Document,
+    limit: usize,
+) -> Vec<ValidationIssue> {
+    MAP_REPLAY_BUDGET.with_borrow_mut(|budget| *budget = (limit, false));
+    BROTLI_BUDGET.with_borrow_mut(|budget| *budget = BrotliBudget::default());
+    let issues = validate_document_inner(compiled, definitions, root_name, document);
+    if BROTLI_BUDGET.with_borrow(|budget| budget.exhausted) {
+        let mut issue = ValidationIssue::new(
+            Vec::new(),
+            "validation within the Brotli resource limits",
+            "Brotli resource limit exhausted",
+            Some("validation inconclusive: Brotli resource limit exhausted".to_owned()),
+        );
+        issue.inconclusive = true;
+        return vec![issue];
+    }
+    if MAP_REPLAY_BUDGET.with_borrow(|budget| budget.1) {
+        let mut issue = ValidationIssue::new(
+            Vec::new(),
+            "validation within the map replay limit",
+            "map replay limit exhausted",
+            Some("validation inconclusive: map replay resource limit exhausted".to_owned()),
+        );
+        issue.inconclusive = true;
+        return vec![issue];
+    }
+    issues
+}
+
+/// Traverse the document using the current validation budget.
+fn validate_document_inner(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    root_name: &str,
+    document: &Document,
+) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
 
     if let Some(rhs) = root_cbor_sequence_controller(definitions, root_name) {
+        for (index, item) in document.items().iter().enumerate() {
+            if !check_map_keys(item, &mut vec![PathStep::DocItem(index)], &mut issues) {
+                return issues;
+            }
+        }
         let sequence = Value::Array(document.items().to_vec());
         let mut path = vec![PathStep::DocItem(0)];
         validate_schema_node(
@@ -486,7 +664,7 @@ fn validate_document(
             vec![PathStep::DocItem(1)],
             "a single top-level CBOR item",
             format!("{} top-level items", document.items().len()),
-            Some("CBOR sequence validation is not yet implemented".to_owned()),
+            Some("extra top-level CBOR items after the first item".to_owned()),
         ));
         return issues;
     }
@@ -500,6 +678,10 @@ fn validate_document(
         ));
         return issues;
     };
+
+    if !check_map_keys(item, &mut vec![PathStep::DocItem(0)], &mut issues) {
+        return issues;
+    }
 
     let mut path = vec![PathStep::DocItem(0)];
     validate_named_rule(
@@ -1298,6 +1480,34 @@ fn validate_type2(
         return;
     }
 
+    if trimmed.starts_with('&') {
+        let group = children
+            .iter()
+            .find_map(|child| {
+                match child {
+                    WrappedNode::Syntax { rule, text, .. } if rule == "groupname" => {
+                        definitions
+                            .get(text.trim())
+                            .and_then(|node| rule_rhs_or_self(node))
+                    },
+                    _ => None,
+                }
+            })
+            .and_then(|node| node_children_find(node, "group"));
+        if let Some(group) = group
+            && validate_group_scalar_choice(compiled, definitions, group, value, path)
+        {
+            return;
+        }
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "a declared group choice",
+            format!("{value}"),
+            Some("none of the group entries matched".to_owned()),
+        ));
+        return;
+    }
+
     if trimmed.starts_with('(') {
         if let Some(inner) = children
             .iter()
@@ -1374,6 +1584,47 @@ fn validate_type2(
         format!("{value}"),
         Some(format!("unsupported type syntax `{trimmed}`")),
     ));
+}
+
+/// Match the entries of a group as scalar alternatives, expanding nested groups.
+fn validate_group_scalar_choice(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    group: &WrappedNode,
+    value: &Value,
+    path: &mut Vec<PathStep>,
+) -> bool {
+    for choice in group_children(group, "grpchoice") {
+        if let Some(entries) = extract_grpent_nodes(choice) {
+            for entry in entries {
+                if let Some(body) = find_grpent_body(entry) {
+                    if matches!(body, WrappedNode::Syntax { rule, .. } if rule == "group") {
+                        if validate_group_scalar_choice(compiled, definitions, body, value, path) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let mut local_issues = Vec::new();
+                    let warning_len = validation_warning_count();
+                    let note_len = schema_note_count();
+                    validate_schema_node(
+                        compiled,
+                        definitions,
+                        body,
+                        value,
+                        path,
+                        &mut local_issues,
+                    );
+                    if local_issues.is_empty() {
+                        return true;
+                    }
+                    truncate_validation_warnings(warning_len);
+                    truncate_current_schema_notes(note_len);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Validate a `group` node.
@@ -1631,25 +1882,52 @@ fn validate_map_group(
 
     let mut branch_issues = Vec::new();
     for grpchoice in group_children(group, "grpchoice") {
-        let mut used = vec![false; entries.len()];
-        let mut local_issues = Vec::new();
-        let warning_len = validation_warning_count();
-        let note_len = schema_note_count();
-        if validate_grpchoice_map(
-            compiled,
-            definitions,
-            grpchoice,
-            entries,
-            &mut used,
-            path,
-            &mut local_issues,
-            true,
-        ) {
-            return;
+        let mut key_offsets: Vec<_> = (0..entries.len()).collect();
+        let wire_order =
+            CURRENT_SERIALIZATION_FLOOR.with_borrow(|floor| floor.is_some_and(|width| width >= 2));
+        if !wire_order {
+            key_offsets.sort_by_cached_key(|&offset| {
+                entries.get(offset).map(|entry| semantic_key(&entry.key))
+            });
         }
-        truncate_validation_warnings(warning_len);
-        truncate_current_schema_notes(note_len);
-        branch_issues.push(local_issues);
+        MAP_REPLAYS.with_borrow_mut(|stack| {
+            stack.push(MapReplay {
+                key_offsets,
+                wire_order,
+                entries_address: entries.as_ptr() as usize,
+                ..MapReplay::default()
+            });
+        });
+        while charge_map_replay() {
+            let mut used = vec![false; entries.len()];
+            let mut local_issues = Vec::new();
+            let warning_len = validation_warning_count();
+            let note_len = schema_note_count();
+            if validate_grpchoice_map(
+                compiled,
+                definitions,
+                grpchoice,
+                entries,
+                &mut used,
+                path,
+                &mut local_issues,
+                true,
+            ) {
+                MAP_REPLAYS.with_borrow_mut(|stack| {
+                    stack.pop();
+                });
+                return;
+            }
+            truncate_validation_warnings(warning_len);
+            truncate_current_schema_notes(note_len);
+            branch_issues.push(local_issues);
+            if !advance_map_replay() {
+                break;
+            }
+        }
+        MAP_REPLAYS.with_borrow_mut(|stack| {
+            stack.pop();
+        });
     }
 
     issues.push(ValidationIssue::new(
@@ -1754,8 +2032,104 @@ fn validate_ctlop_value(
                 ));
             }
         },
+        ".bits" => {
+            let mask = named_reference(rhs)
+                .and_then(|name| definitions.get(&name))
+                .and_then(|node| {
+                    let WrappedNode::RuleLine { children, .. } = node else {
+                        return None;
+                    };
+                    let WrappedNode::Syntax { rule, children, .. } = find_rhs_node(children)?
+                    else {
+                        return None;
+                    };
+                    if rule != "type" {
+                        return None;
+                    }
+                    let [WrappedNode::Syntax { rule, children, .. }] = children.as_slice() else {
+                        return None;
+                    };
+                    if rule != "type1" {
+                        return None;
+                    }
+                    let [
+                        WrappedNode::Syntax {
+                            rule,
+                            text,
+                            children,
+                            ..
+                        },
+                    ] = children.as_slice()
+                    else {
+                        return None;
+                    };
+                    if rule != "type2"
+                        || !text
+                            .trim_start()
+                            .strip_prefix('&')?
+                            .trim_start()
+                            .starts_with('(')
+                    {
+                        return None;
+                    }
+                    let [group @ WrappedNode::Syntax { rule, .. }] = children.as_slice() else {
+                        return None;
+                    };
+                    (rule == "group").then_some(group)
+                })
+                .and_then(|group| {
+                    let mut mask = 0_u64;
+                    for choice in group_children(group, "grpchoice") {
+                        for entry in extract_grpent_nodes(choice)? {
+                            let body = find_grpent_body(entry)?;
+                            let WrappedNode::Syntax { children, .. } = body else {
+                                return None;
+                            };
+                            let [WrappedNode::Syntax { rule, children, .. }] = children.as_slice()
+                            else {
+                                return None;
+                            };
+                            if rule != "type1" {
+                                return None;
+                            }
+                            let [WrappedNode::Syntax { rule, children, .. }] = children.as_slice()
+                            else {
+                                return None;
+                            };
+                            if rule != "type2" {
+                                return None;
+                            }
+                            let [node @ WrappedNode::Syntax { rule, .. }] = children.as_slice()
+                            else {
+                                return None;
+                            };
+                            if rule != "value" {
+                                return None;
+                            }
+                            let position = parse_integer_from_node(node)?;
+                            let position = u32::try_from(position).ok()?;
+                            mask |= 1_u64.checked_shl(position)?;
+                        }
+                    }
+                    Some(mask)
+                });
+            let valid = mask
+                .zip(value_to_i128(value).and_then(|v| u64::try_from(v).ok()))
+                .is_some_and(|(mask, value)| value & !mask == 0);
+            if !valid {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "declared bit positions",
+                    format!("{value}"),
+                    Some(".bits constraint failed or controller is unsupported".to_owned()),
+                ));
+            }
+        },
         ".regexp" => {
             let _ = validate_regex_rhs(compiled, rhs, value, path, issues);
+        },
+        ".x-brotli" => {
+            validate_brotli(compiled, definitions, rhs, value, path, issues);
         },
         op if is_compression_ctlop(op) => {
             record_validation_warning_once(
@@ -1818,9 +2192,9 @@ fn validate_ctlop_value(
             // validation has no feature selection context. If the LHS matched,
             // runtime validation has nothing else to check for these operators.
         },
-        ".x-enc" | ".x-hash" => {
-            // Plain `.x-enc` and `.x-hash` are annotations on the carrier bytes here.
-            // The LHS validation above already proved the value is acceptable
+        ".x-enc" | ".x-hash" | ".x-sign" => {
+            // These operators annotate the carrier bytes without validating their
+            // contents. The LHS validation above already proved the value is acceptable
             // as a byte string; checking the wrapped value requires algorithm/key
             // context that CDDL does not carry.
         },
@@ -1833,6 +2207,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::Cbor,
+                false,
             );
         },
         ".cborseq" => {
@@ -1844,6 +2219,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::CborSeq,
+                false,
             );
         },
         ".prefp" => {
@@ -1855,6 +2231,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::Prefp,
+                is_any_type2(lhs),
             );
         },
         ".prefpseq" => {
@@ -1866,6 +2243,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::PrefpSeq,
+                is_any_type2(lhs),
             );
         },
         ".dtrm" => {
@@ -1877,6 +2255,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::Dtrm,
+                is_any_type2(lhs),
             );
         },
         ".dtrmseq" => {
@@ -1888,6 +2267,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::DtrmSeq,
+                is_any_type2(lhs),
             );
         },
         _ => {
@@ -1911,6 +2291,171 @@ fn find_tag_inner_type(node: &WrappedNode) -> Option<&WrappedNode> {
         .iter()
         .rev()
         .find(|child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "type"))
+}
+
+/// Release the nesting charge after validation of a decompressed controller.
+struct BrotliDepth;
+
+impl Drop for BrotliDepth {
+    fn drop(&mut self) {
+        BROTLI_BUDGET.with_borrow_mut(|budget| budget.depth -= 1);
+    }
+}
+
+/// Decode one bounded standard Brotli stream and validate its original CBOR bytes.
+fn validate_brotli(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    rhs: &WrappedNode,
+    value: &Value,
+    path: &mut Vec<PathStep>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+
+    let Some(input) = value_to_bytes(value) else {
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "Brotli byte string",
+            format!("{value}"),
+            None,
+        ));
+        return;
+    };
+    let admitted = BROTLI_BUDGET.with_borrow_mut(|budget| {
+        if budget.exhausted || budget.depth >= budget.max_depth || input.len() > budget.input {
+            budget.exhausted = true;
+            false
+        } else {
+            budget.input -= input.len();
+            budget.depth += 1;
+            true
+        }
+    });
+    if !admitted {
+        return;
+    }
+    let _depth = BrotliDepth;
+    // Strict mode prevents large-window streams allocating beyond 16 MiB.
+    let mut state = BrotliState::new_strict(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let mut output = Vec::new();
+    let mut input_offset = 0;
+    let mut available_in = input.len();
+    let mut total_out = 0;
+    loop {
+        let remaining = BROTLI_BUDGET.with_borrow_mut(|budget| {
+            if budget.steps == 0 {
+                budget.exhausted = true;
+                None
+            } else {
+                budget.steps -= 1;
+                Some(budget.output)
+            }
+        });
+        let Some(remaining) = remaining else { return };
+        let mut chunk = [0_u8; 4096];
+        let mut available_out = chunk.len().min(remaining);
+        let mut output_offset = 0;
+        let before_in = input_offset;
+        let result = BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            input,
+            &mut available_out,
+            &mut output_offset,
+            &mut chunk,
+            &mut total_out,
+            &mut state,
+        );
+        if output_offset > remaining || output.try_reserve_exact(output_offset).is_err() {
+            BROTLI_BUDGET.with_borrow_mut(|budget| budget.exhausted = true);
+            return;
+        }
+        BROTLI_BUDGET.with_borrow_mut(|budget| budget.output -= output_offset);
+        let Some(produced) = chunk.get(..output_offset) else {
+            BROTLI_BUDGET.with_borrow_mut(|budget| budget.exhausted = true);
+            return;
+        };
+        output.extend_from_slice(produced);
+        match result {
+            BrotliResult::ResultSuccess if available_in == 0 => break,
+            BrotliResult::ResultSuccess | BrotliResult::ResultFailure => {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "one complete Brotli stream",
+                    "invalid stream",
+                    None,
+                ));
+                return;
+            },
+            BrotliResult::NeedsMoreOutput if remaining == output_offset => {
+                BROTLI_BUDGET.with_borrow_mut(|budget| budget.exhausted = true);
+                return;
+            },
+            BrotliResult::NeedsMoreInput if available_in == 0 => {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "one complete Brotli stream",
+                    "truncated stream",
+                    None,
+                ));
+                return;
+            },
+            _ if before_in == input_offset && output_offset == 0 => {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "one complete Brotli stream",
+                    "decoder made no progress",
+                    None,
+                ));
+                return;
+            },
+            _ => {},
+        }
+    }
+    let Ok(document) = Document::parse(&output) else {
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "one CBOR item",
+            "invalid decompressed CBOR",
+            None,
+        ));
+        return;
+    };
+    if document.items().len() != 1
+        || cbork_utils::serialization_checker::check_serialization(
+            &output,
+            cbork_utils::serialization_checker::SerializationMode::Cbor,
+            false,
+        )
+        .is_err()
+    {
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "one CBOR item",
+            "invalid decompressed CBOR",
+            None,
+        ));
+        return;
+    }
+    let Some(item) = document.items().first() else {
+        return;
+    };
+    let mut child_path = path.clone();
+    child_path.push(PathStep::EmbeddedItem(0));
+    if !check_map_keys(item, &mut child_path, issues) {
+        return;
+    }
+    let _floor = SerializationFloorReset::new();
+    let previous_source = set_current_source_bytes(&output);
+    let previous_path = set_current_source_path(path);
+    validate_schema_node(compiled, definitions, rhs, item, &mut child_path, issues);
+    restore_current_source_bytes(previous_source);
+    restore_current_source_path(previous_path);
 }
 
 /// Validate an embedded CBOR payload from a `bstr` and record a render hint.
@@ -1944,10 +2489,11 @@ fn validate_embedded_cbor_with_hint(
     path: &mut Vec<PathStep>,
     issues: &mut Vec<ValidationIssue>,
     operator: EmbeddedCborOperator,
+    direct: bool,
 ) -> bool {
     let start_len = issues.len();
 
-    if let Some(bytes) = value_to_bytes(value) {
+    if let Some(bytes) = value_to_bytes(value).filter(|_| !direct) {
         // Explicit bstr payload creates a new independent scope —
         // reset the serialization floor so nested controls are not
         // suppressed by an outer `.dtrm` or `.prefp` on the bstr
@@ -2054,6 +2600,13 @@ fn validate_embedded_cbor_with_hint(
                 Some("embedded CBOR was not a single item".to_owned()),
             ));
             return false;
+        }
+        for (index, item) in document.items().iter().enumerate() {
+            let mut child_path = path.clone();
+            child_path.push(PathStep::EmbeddedItem(index));
+            if !check_map_keys(item, &mut child_path, issues) {
+                return false;
+            }
         }
 
         let previous_source = set_current_source_bytes(bytes);
@@ -4170,7 +4723,10 @@ fn format_root_selection_error(
         RootSelectionError::IndefiniteRoot { name, .. } => {
             format!(
                 "validation error: \"{name}\" names a CDDL group; \
-                 groups are indefinite and cannot be selected as the validation root"
+                 groups are indefinite and cannot be selected as the validation root. \
+                 To validate a map-member group, declare a complete map rule in the \
+                 primary schema, for example `wrapper = {{ {name} }}`, and select \
+                 it with `--type wrapper` (use an array wrapper for array-member groups)"
             )
         },
     }
@@ -4754,20 +5310,7 @@ fn validate_array_group_splice(
                     )
                 })
         },
-        "type2" if text.trim_start().starts_with('{') => {
-            if matches!(items.get(item_index), Some(Value::Map(_))) {
-                return Ok(None);
-            }
-            validate_array_group_splice_type2(
-                compiled,
-                definitions,
-                children,
-                items,
-                item_index,
-                path,
-                issues,
-            )
-        },
+        "type2" if text.trim_start().starts_with('{') => Ok(None),
         "type2" => {
             children
                 .iter()
@@ -4912,34 +5455,6 @@ fn validate_array_group_splice_type(
         issues.extend(best);
     }
     Err(())
-}
-
-/// Validate a `type2` group as a splice into the containing array.
-fn validate_array_group_splice_type2(
-    compiled: &CompiledCDDL,
-    definitions: &HashMap<String, &WrappedNode>,
-    children: &[WrappedNode],
-    items: &[Value],
-    item_index: usize,
-    path: &[PathStep],
-    issues: &mut Vec<ValidationIssue>,
-) -> Result<Option<usize>, ()> {
-    let Some(group) = children
-        .iter()
-        .find(|child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "group"))
-    else {
-        return Ok(None);
-    };
-
-    validate_array_group_splice_group(
-        compiled,
-        definitions,
-        group,
-        items,
-        item_index,
-        path,
-        issues,
-    )
 }
 
 /// Validate a concrete group as a splice into the containing array.
@@ -5109,25 +5624,77 @@ fn validate_grpchoice_map(
         return false;
     };
 
-    for grpent in grpent_nodes {
-        let Some(body) = find_grpent_body(grpent) else {
-            issues.push(ValidationIssue::new(
-                path.to_owned(),
-                "a group element body",
-                "missing body",
-                Some("could not locate the group element payload".to_owned()),
-            ));
+    // The sibling shortcuts below operate on unnormalized entries; numeric
+    // occurrences can span nodes and must use the general replay path.
+    let numeric_occurrences = grpent_nodes.iter().enumerate().any(|(index, node)| {
+        find_occurrence(node)
+            .is_some_and(|occur| child_text(occur).bytes().any(|byte| byte.is_ascii_digit()))
+            || matches!(
+                extract_array_group_element_with_split_lower_bound(compiled, &grpent_nodes, index),
+                Ok(Some(_))
+            )
+    });
+    let mut member_index = 0;
+    while member_index < grpent_nodes.len() {
+        let start = member_index;
+        let Some(grpent) = grpent_nodes.get(start).copied() else {
             return false;
         };
-        let memberkey = find_memberkey(grpent);
-        let occur = grpent_occurrence(grpent);
+        let normalized =
+            extract_array_group_element_with_split_lower_bound(compiled, &grpent_nodes, start);
+        let (body, occurrence, consumed) = match normalized {
+            Ok(Some((element, consumed))) => (element.body, element.occurrence, consumed),
+            Ok(None) => {
+                match array_occurrence(compiled, grpent) {
+                    Ok(Some((occurrence, split))) => {
+                        let consumed = if split || find_grpent_body(grpent).is_none() {
+                            2
+                        } else {
+                            1
+                        };
+                        let Some(body) = grpent_nodes
+                            .get(start + consumed - 1)
+                            .and_then(|node| find_grpent_body(node))
+                        else {
+                            return false;
+                        };
+                        (body, occurrence, consumed)
+                    },
+                    Ok(None) => {
+                        let Some(body) = find_grpent_body(grpent) else {
+                            return false;
+                        };
+                        (body, ArrayOccurrence::One, 1)
+                    },
+                    Err(()) => return false,
+                }
+            },
+            Err(()) => return false,
+        };
+        member_index += consumed;
+        let memberkey = grpent_nodes
+            .get(member_index - 1)
+            .and_then(|node| find_memberkey(node));
+        let occur = match occurrence {
+            ArrayOccurrence::One => "",
+            ArrayOccurrence::Optional => "?",
+            ArrayOccurrence::Range { .. } => "*",
+        };
+        let (min, max) = match occurrence {
+            ArrayOccurrence::One => (1, Some(1)),
+            ArrayOccurrence::Optional => (0, Some(1)),
+            ArrayOccurrence::Range { min, max } => (min, max),
+        };
+        if max.is_some_and(|max| min > max) {
+            return false;
+        }
 
         if memberkey.is_none() {
             if !validate_nested_map_group_entry(
                 compiled,
                 definitions,
                 body,
-                occur,
+                occurrence,
                 entries,
                 used,
                 path,
@@ -5138,9 +5705,79 @@ fn validate_grpchoice_map(
             continue;
         }
 
-        let Some((entry_index, entry)) =
-            find_matching_map_entry(compiled, definitions, memberkey, entries, used)
-        else {
+        if occur == "*"
+            && require_all_used
+            && !numeric_occurrences
+            && grpent_nodes.get(start..).is_some_and(|remaining| {
+                !remaining_map_keys_feasible(compiled, definitions, remaining, entries, used)
+            })
+        {
+            issues.push(ValidationIssue::new(
+                path.to_owned(),
+                "no trailing map entries",
+                "unmatched map entry",
+                Some("map had extra entries".to_owned()),
+            ));
+            return false;
+        }
+
+        if occur == "*"
+            && !numeric_occurrences
+            && grpent_nodes.get(member_index..).is_some_and(|siblings| {
+                !required_map_siblings_feasible(compiled, definitions, siblings, entries, used)
+            })
+        {
+            issues.push(ValidationIssue::new(
+                path.to_owned(),
+                "matching required map entries",
+                "no distinct matches",
+                Some("required map siblings cannot be satisfied".to_owned()),
+            ));
+            return false;
+        }
+
+        if occur == "*" {
+            let reservation = if require_all_used && max.is_none() && !numeric_occurrences {
+                grpent_nodes.get(member_index..).and_then(|siblings| {
+                    map_sibling_reservations(compiled, definitions, siblings, entries, used)
+                })
+            } else {
+                None
+            };
+            if !validate_repeated_map_member(
+                compiled,
+                definitions,
+                memberkey,
+                body,
+                min,
+                max,
+                entries,
+                used,
+                path,
+                issues,
+                reservation.is_some(),
+                reservation.as_ref().map_or(&[], |(required, _)| required),
+                reservation.as_ref().map_or(&[], |(_, optional)| optional),
+            ) {
+                return false;
+            }
+            continue;
+        }
+
+        let mut excluded = used.to_vec();
+        let mut candidates = Vec::new();
+        while let Some((index, entry)) =
+            find_matching_map_entry(compiled, definitions, memberkey, entries, &excluded)
+        {
+            candidates.push((index, entry));
+            if let Some(slot) = excluded.get_mut(index) {
+                *slot = true;
+            } else {
+                return false;
+            }
+        }
+        let selected = map_choice(candidates.len() + usize::from(occur == "?"));
+        let Some(&(entry_index, entry)) = candidates.get(selected) else {
             if occur == "?" {
                 continue;
             }
@@ -5195,45 +5832,386 @@ fn validate_grpchoice_map(
     issues.is_empty()
 }
 
+/// Reject only entries incompatible with every remaining keyed member.
+fn remaining_map_keys_feasible(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    remaining: &[&WrappedNode],
+    entries: &[MapEntry],
+    used: &[bool],
+) -> bool {
+    let members: Option<Vec<_>> = remaining
+        .iter()
+        .map(|member| Some((find_memberkey(member)?, find_grpent_body(member)?)))
+        .collect();
+    let Some(members) = members else {
+        // A nested group may consume entries in ways this check cannot predict.
+        return true;
+    };
+    entries.iter().enumerate().all(|(index, entry)| {
+        used.get(index).copied().unwrap_or(false)
+            || members.iter().any(|(key, body)| {
+                let key_matches = if let Some(bareword) = memberkey_bareword_text(key) {
+                    matches!(&entry.key, Value::Text(actual) if actual == bareword)
+                } else {
+                    map_value_might_match(compiled, definitions, key, &entry.key)
+                };
+                key_matches && map_value_might_match(compiled, definitions, body, &entry.value)
+            })
+    })
+}
+
+/// Check whether known required keyed siblings can each consume a distinct entry.
+fn required_map_siblings_feasible(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    siblings: &[&WrappedNode],
+    entries: &[MapEntry],
+    used: &[bool],
+) -> bool {
+    let mut candidates = Vec::new();
+    for sibling in siblings {
+        if !matches!(grpent_occurrence(sibling), "" | "+") {
+            continue;
+        }
+        let (Some(key), Some(body)) = (find_memberkey(sibling), find_grpent_body(sibling)) else {
+            continue;
+        };
+        let mut excluded = used.to_vec();
+        let mut matches = Vec::new();
+        while let Some((index, entry)) =
+            find_matching_map_entry(compiled, definitions, Some(key), entries, &excluded)
+        {
+            if map_value_might_match(compiled, definitions, body, &entry.value) {
+                matches.push(index);
+            }
+            let Some(slot) = excluded.get_mut(index) else {
+                return true;
+            };
+            *slot = true;
+        }
+        candidates.push(matches);
+    }
+    let mut owners = vec![None; entries.len()];
+    for sibling in 0..candidates.len() {
+        let mut seen = vec![false; entries.len()];
+        if !assign_required_map_sibling(sibling, &candidates, &mut owners, &mut seen) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Find an augmenting path for one required sibling.
+fn assign_required_map_sibling(
+    sibling: usize,
+    candidates: &[Vec<usize>],
+    owners: &mut [Option<usize>],
+    seen: &mut [bool],
+) -> bool {
+    let Some(indices) = candidates.get(sibling) else {
+        return false;
+    };
+    for &index in indices {
+        let Some(visited) = seen.get_mut(index) else {
+            continue;
+        };
+        if *visited {
+            continue;
+        }
+        *visited = true;
+        let Some(owner) = owners.get(index).copied() else {
+            continue;
+        };
+        if owner.is_none_or(|other| assign_required_map_sibling(other, candidates, owners, seen))
+            && let Some(slot) = owners.get_mut(index)
+        {
+            *slot = Some(sibling);
+            return true;
+        }
+    }
+    false
+}
+
+/// Identify forced sibling entries and entries that other siblings might consume.
+fn map_sibling_reservations(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    siblings: &[&WrappedNode],
+    entries: &[MapEntry],
+    used: &[bool],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+    for sibling in siblings {
+        if matches!(grpent_occurrence(sibling), "?" | "*" | "+") {
+            let key = find_memberkey(sibling)?;
+            let body = find_grpent_body(sibling)?;
+            let mut excluded = used.to_vec();
+            while let Some((index, entry)) =
+                find_matching_map_entry(compiled, definitions, Some(key), entries, &excluded)
+            {
+                if map_value_might_match(compiled, definitions, body, &entry.value) {
+                    optional.push(index);
+                }
+                *excluded.get_mut(index)? = true;
+            }
+        } else {
+            let index = uniquely_required_map_entry(compiled, definitions, sibling, entries, used)?;
+            if required.contains(&index) {
+                return None;
+            }
+            required.push(index);
+        }
+    }
+    Some((required, optional))
+}
+
+/// Only cache built-in scalar predicates, never references or compound controls.
+fn cacheable_map_primitive(
+    definitions: &HashMap<String, &WrappedNode>,
+    node: &WrappedNode,
+) -> bool {
+    let text = child_text(node).trim().trim_end_matches("=>").trim();
+    matches!(
+        text,
+        "uint" | "nint" | "int" | "bool" | "tstr" | "text" | "bstr" | "bytes" | "null"
+    ) && !definitions.contains_key(text)
+}
+
+/// Discard a sibling candidate only when its value conclusively cannot match.
+fn map_value_might_match(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    body: &WrappedNode,
+    value: &Value,
+) -> bool {
+    let cache_key = cacheable_map_primitive(definitions, body).then(|| {
+        (
+            std::ptr::from_ref(body) as usize,
+            std::ptr::from_ref(value) as usize,
+            CURRENT_SERIALIZATION_FLOOR.with_borrow(|floor| *floor),
+        )
+    });
+    if let Some(result) = cache_key.and_then(|key| {
+        MAP_REPLAYS.with_borrow(|stack| {
+            stack
+                .last()
+                .and_then(|replay| replay.primitive_compatibility.get(&key).copied())
+        })
+    }) {
+        return result;
+    }
+    let budget_before = MAP_REPLAY_BUDGET.with_borrow(|budget| *budget);
+    let warning_len = validation_warning_count();
+    let note_len = schema_note_count();
+    let mut issues = Vec::new();
+    MAP_REPLAYS.with_borrow_mut(|stack| stack.push(MapReplay::default()));
+    validate_schema_node(
+        compiled,
+        definitions,
+        body,
+        value,
+        &mut Vec::new(),
+        &mut issues,
+    );
+    let has_choices = MAP_REPLAYS
+        .with_borrow_mut(|stack| stack.pop().is_none_or(|replay| !replay.choices.is_empty()));
+    truncate_validation_warnings(warning_len);
+    truncate_current_schema_notes(note_len);
+    let exhausted = MAP_REPLAY_BUDGET.with_borrow(|budget| *budget);
+    let result = issues.is_empty() || has_choices || exhausted.1;
+    if !has_choices
+        && budget_before == exhausted
+        && !exhausted.1
+        && let Some(key) = cache_key
+    {
+        MAP_REPLAYS.with_borrow_mut(|stack| {
+            if let Some(replay) = stack.last_mut() {
+                replay.primitive_compatibility.insert(key, result);
+            }
+        });
+    }
+    result
+}
+
+/// Reserve an entry only when a required keyed sibling has exactly one key match.
+fn uniquely_required_map_entry(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    sibling: &WrappedNode,
+    entries: &[MapEntry],
+    used: &[bool],
+) -> Option<usize> {
+    if !grpent_occurrence(sibling).is_empty() {
+        return None;
+    }
+    let key = find_memberkey(sibling)?;
+    let (index, _) = find_matching_map_entry(compiled, definitions, Some(key), entries, used)?;
+    let mut excluded = used.to_vec();
+    *excluded.get_mut(index)? = true;
+    if find_matching_map_entry(compiled, definitions, Some(key), entries, &excluded).is_some() {
+        return None;
+    }
+    Some(index)
+}
+
+/// Match repeated keyed entries, retaining choices for later siblings.
+fn validate_repeated_map_member(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    memberkey: Option<&WrappedNode>,
+    body: &WrappedNode,
+    min: usize,
+    max: Option<usize>,
+    entries: &[MapEntry],
+    used: &mut [bool],
+    path: &[PathStep],
+    issues: &mut Vec<ValidationIssue>,
+    must_consume_all: bool,
+    reserved: &[usize],
+    optional: &[usize],
+) -> bool {
+    let mut count = 0;
+    let mut next_index = 0;
+    loop {
+        if max.is_some_and(|max| count >= max) {
+            return true;
+        }
+        let mut excluded = used.to_vec();
+        for index in reserved {
+            if let Some(slot) = excluded.get_mut(*index) {
+                *slot = true;
+            }
+        }
+        for slot in excluded.iter_mut().take(next_index) {
+            *slot = true;
+        }
+        let mut candidates = Vec::new();
+        while let Some((index, entry)) =
+            find_matching_map_entry(compiled, definitions, memberkey, entries, &excluded)
+        {
+            candidates.push((index, entry));
+            let Some(slot) = excluded.get_mut(index) else {
+                return false;
+            };
+            *slot = true;
+        }
+        let may_stop = count >= min;
+        if candidates.is_empty() {
+            if may_stop {
+                return true;
+            }
+            issues.push(ValidationIssue::new(
+                path.to_owned(),
+                "a matching map entry",
+                "no match",
+                Some("required map entry was missing".to_owned()),
+            ));
+            return false;
+        }
+        let choice = if must_consume_all {
+            0
+        } else {
+            map_choice(candidates.len() + usize::from(may_stop))
+        };
+        if choice == candidates.len() {
+            return true;
+        }
+        let Some(&(index, entry)) = candidates.get(choice) else {
+            return false;
+        };
+        if must_consume_all && optional.contains(&index) && map_choice(2) == 1 {
+            next_index = index + 1;
+            continue;
+        }
+        let mut key_path = path.to_owned();
+        key_path.push(PathStep::MapKey(index));
+        let mut value_path = path.to_owned();
+        value_path.push(PathStep::MapValue(index));
+        let previous_issues = issues.len();
+        if let Some(key_node) = memberkey {
+            record_schema_note_once(&key_path, schema_summary(key_node));
+            validate_schema_node(
+                compiled,
+                definitions,
+                key_node,
+                &entry.key,
+                &mut key_path,
+                issues,
+            );
+        }
+        record_schema_note_once(&value_path, schema_summary(body));
+        validate_schema_node(
+            compiled,
+            definitions,
+            body,
+            &entry.value,
+            &mut value_path,
+            issues,
+        );
+        if issues.len() > previous_issues {
+            return false;
+        }
+        if let Some(slot) = used.get_mut(index) {
+            *slot = true;
+        }
+        count += 1;
+        // Visit each subset in entry order, never its equivalent permutations.
+        next_index = index + 1;
+    }
+}
+
 /// Validate a no-memberkey map `grpent` as a nested group entry.
 fn validate_nested_map_group_entry(
     compiled: &CompiledCDDL,
     definitions: &HashMap<String, &WrappedNode>,
     body: &WrappedNode,
-    occur: &str,
+    occurrence: ArrayOccurrence,
     entries: &[MapEntry],
     used: &mut [bool],
     path: &[PathStep],
     issues: &mut Vec<ValidationIssue>,
 ) -> bool {
-    match occur {
-        "?" => {
-            let _ = try_validate_map_group_body(
-                compiled,
-                definitions,
-                body,
-                entries,
-                used,
-                path,
-                issues,
-            );
+    match occurrence {
+        ArrayOccurrence::Optional => {
+            if map_choice(2) == 0 {
+                let _ = try_validate_map_group_body(
+                    compiled,
+                    definitions,
+                    body,
+                    entries,
+                    used,
+                    path,
+                    issues,
+                );
+            }
             true
         },
-        "+" | "*" => {
+        ArrayOccurrence::Range { min, max } => {
             let mut count = 0usize;
-            while try_validate_map_group_body(
-                compiled,
-                definitions,
-                body,
-                entries,
-                used,
-                path,
-                issues,
-            ) {
-                count = count.saturating_add(1);
+            while max.is_none_or(|max| count < max) && (count < min || map_choice(2) == 0) {
+                match try_validate_map_group_body(
+                    compiled,
+                    definitions,
+                    body,
+                    entries,
+                    used,
+                    path,
+                    issues,
+                ) {
+                    Some(progress) => {
+                        count = count.saturating_add(1);
+                        if !progress {
+                            count = count.max(min);
+                            break;
+                        }
+                    },
+                    None => break,
+                }
             }
 
-            if occur == "+" && count == 0 {
+            if count < min {
                 issues.push(ValidationIssue::new(
                     path.to_owned(),
                     "one or more matching map group entries",
@@ -5245,9 +6223,8 @@ fn validate_nested_map_group_entry(
 
             true
         },
-        _ => {
-            if try_validate_map_group_body(compiled, definitions, body, entries, used, path, issues)
-            {
+        ArrayOccurrence::One => {
+            if validate_map_group_body(compiled, definitions, body, entries, used, path, issues) {
                 true
             } else {
                 issues.push(ValidationIssue::new(
@@ -5271,23 +6248,21 @@ fn try_validate_map_group_body(
     used: &mut [bool],
     path: &[PathStep],
     issues: &mut Vec<ValidationIssue>,
-) -> bool {
+) -> Option<bool> {
     let used_before = used.to_vec();
     let issue_len = issues.len();
     let warning_len = validation_warning_count();
     let note_len = schema_note_count();
 
-    if validate_map_group_body(compiled, definitions, body, entries, used, path, issues)
-        && used != used_before.as_slice()
-    {
-        return true;
+    if validate_map_group_body(compiled, definitions, body, entries, used, path, issues) {
+        return Some(used != used_before.as_slice());
     }
 
     used.copy_from_slice(&used_before);
     issues.truncate(issue_len);
     truncate_validation_warnings(warning_len);
     truncate_current_schema_notes(note_len);
-    false
+    None
 }
 
 /// Validate a schema node that appears where CDDL expects a map group entry.
@@ -5547,7 +6522,12 @@ fn validate_map_group_node(
     issues: &mut Vec<ValidationIssue>,
 ) -> bool {
     let mut branch_issues = Vec::new();
-    for grpchoice in group_children(group, "grpchoice") {
+    let choices = group_children(group, "grpchoice");
+    let selected = map_choice(choices.len());
+    for (index, grpchoice) in choices.into_iter().enumerate() {
+        if index != selected {
+            continue;
+        }
         let mut local_used = used.to_vec();
         let mut local_issues = Vec::new();
         let warning_len = validation_warning_count();
@@ -5561,8 +6541,7 @@ fn validate_map_group_node(
             path,
             &mut local_issues,
             false,
-        ) && local_used != *used
-        {
+        ) {
             used.copy_from_slice(&local_used);
             return true;
         }
@@ -5589,10 +6568,13 @@ fn validate_map_type_choice(
 ) -> bool {
     let mut saw_branch = false;
     let mut branch_issues = Vec::new();
-    for child in children {
-        if let WrappedNode::Syntax { rule, .. } = child
-            && rule == "type1"
-        {
+    let branches: Vec<_> = children
+        .iter()
+        .filter(|child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "type1"))
+        .collect();
+    let selected = map_choice(branches.len());
+    for (index, child) in branches.into_iter().enumerate() {
+        if index == selected {
             saw_branch = true;
             let mut local_used = used.to_vec();
             let mut local_issues = Vec::new();
@@ -5606,8 +6588,7 @@ fn validate_map_type_choice(
                 &mut local_used,
                 path,
                 &mut local_issues,
-            ) && local_used != *used
-            {
+            ) {
                 used.copy_from_slice(&local_used);
                 return true;
             }
@@ -5718,7 +6699,11 @@ fn validate_named_map_group(
     let plugs = resolution.plugs_for(name);
     if !plugs.is_empty() {
         let mut branch_issues = Vec::new();
-        for plug in plugs {
+        let selected = map_choice(plugs.len());
+        for (index, plug) in plugs.iter().enumerate() {
+            if index != selected {
+                continue;
+            }
             let mut local_used = used.to_vec();
             let mut local_issues = Vec::new();
             let warning_len = validation_warning_count();
@@ -5731,8 +6716,7 @@ fn validate_named_map_group(
                 &mut local_used,
                 path,
                 &mut local_issues,
-            ) && local_used != *used
-            {
+            ) {
                 used.copy_from_slice(&local_used);
                 return true;
             }
@@ -5773,45 +6757,116 @@ fn find_matching_map_entry<'a>(
     entries: &'a [MapEntry],
     used: &[bool],
 ) -> Option<(usize, &'a MapEntry)> {
-    entries
-        .iter()
-        .enumerate()
-        .find(|(index, entry)| {
-            if used.get(*index).copied().unwrap_or(false) {
-                return false;
+    if let Some(bareword) = memberkey.and_then(memberkey_bareword_text) {
+        let candidates = MAP_REPLAYS.with_borrow_mut(|stack| {
+            let replay = stack.last_mut()?;
+            if replay.entries_address != entries.as_ptr() as usize
+                || replay.key_offsets.len() != entries.len()
+            {
+                return None;
             }
-
-            match memberkey {
-                Some(key_schema) => {
-                    // A bareword memberkey (e.g. `foo` in `{ foo: uint }`)
-                    // names a literal text-string key to match against
-                    // the CBOR map's key, not a schema to validate the
-                    // key value against. Routing barewords through
-                    // `validate_schema_node` would fall into its
-                    // `unsupported syntax rule` arm.
-                    if let Some(bareword) = memberkey_bareword_text(key_schema) {
-                        match &entry.key {
-                            Value::Text(actual) => actual == bareword,
-                            _ => false,
-                        }
+            let candidates = replay
+                .literal_candidates
+                .entry(bareword.to_owned())
+                .or_insert_with(|| {
+                    let needle = SemanticKey::Text(bareword.to_owned());
+                    let mut offsets = if replay.wire_order {
+                        replay
+                            .key_offsets
+                            .iter()
+                            .copied()
+                            .filter(|&offset| {
+                                entries
+                                    .get(offset)
+                                    .is_some_and(|entry| semantic_key(&entry.key) == needle)
+                            })
+                            .collect::<Vec<_>>()
                     } else {
-                        let mut temp_issues = Vec::new();
-                        let mut path = Vec::new();
-                        validate_schema_node(
-                            compiled,
-                            definitions,
-                            key_schema,
-                            &entry.key,
-                            &mut path,
-                            &mut temp_issues,
-                        );
-                        temp_issues.is_empty()
-                    }
-                },
-                None => true,
-            }
+                        let start = replay.key_offsets.partition_point(|&offset| {
+                            entries
+                                .get(offset)
+                                .is_some_and(|entry| semantic_key(&entry.key) < needle)
+                        });
+                        replay
+                            .key_offsets
+                            .get(start..)
+                            .unwrap_or_default()
+                            .iter()
+                            .copied()
+                            .take_while(|&offset| {
+                                entries
+                                    .get(offset)
+                                    .is_some_and(|entry| semantic_key(&entry.key) == needle)
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    offsets.sort_unstable();
+                    offsets
+                });
+            Some(candidates.clone())
+        });
+        if let Some(candidates) = candidates {
+            return candidates.into_iter().find_map(|offset| {
+                if used.get(offset).copied().unwrap_or(false) {
+                    None
+                } else {
+                    entries.get(offset).map(|entry| (offset, entry))
+                }
+            });
+        }
+    }
+    let cache_key = memberkey
+        .filter(|key| cacheable_map_primitive(definitions, key))
+        .map(|key| {
+            (
+                std::ptr::from_ref(key) as usize,
+                CURRENT_SERIALIZATION_FLOOR.with_borrow(|floor| *floor),
+            )
+        });
+    let cached = cache_key.and_then(|key| {
+        MAP_REPLAYS.with_borrow(|stack| {
+            stack
+                .last()
+                .filter(|replay| replay.entries_address == entries.as_ptr() as usize)
+                .and_then(|replay| replay.key_candidates.get(&key).cloned())
         })
-        .map(|(index, entry)| (index, entry))
+    });
+    let candidates = cached.unwrap_or_else(|| {
+        let budget_before = MAP_REPLAY_BUDGET.with_borrow(|budget| *budget);
+        let offsets: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let matches = match memberkey {
+                    Some(key) => memberkey_bareword_text(key).map_or_else(
+                        || map_value_might_match(compiled, definitions, key, &entry.key),
+                        |bareword| matches!(&entry.key, Value::Text(actual) if actual == bareword),
+                    ),
+                    None => true,
+                };
+                matches.then_some(index)
+            })
+            .collect();
+        let budget_after = MAP_REPLAY_BUDGET.with_borrow(|budget| *budget);
+        if budget_before == budget_after
+            && !budget_after.1
+            && let Some(key) = cache_key
+        {
+            MAP_REPLAYS.with_borrow_mut(|stack| {
+                if let Some(replay) = stack.last_mut()
+                    && replay.entries_address == entries.as_ptr() as usize
+                {
+                    replay.key_candidates.insert(key, offsets.clone());
+                }
+            });
+        }
+        offsets
+    });
+    candidates.into_iter().find_map(|index| {
+        (!used.get(index).copied().unwrap_or(false))
+            .then(|| entries.get(index).map(|entry| (index, entry)))
+            .flatten()
+    })
 }
 
 /// Extract the member-key node from a group element.
@@ -6325,6 +7380,136 @@ fn numeric_ge(
     }
 }
 
+/// Check keys independently of the schema and retain original entry indices.
+fn check_map_keys(
+    value: &Value,
+    path: &mut Vec<PathStep>,
+    issues: &mut Vec<ValidationIssue>,
+) -> bool {
+    match value {
+        Value::Map(entries) => {
+            let mut index: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .map(|(offset, entry)| (semantic_key(&entry.key), offset))
+                .collect();
+            index.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for pair in index.windows(2) {
+                if let [(left, _), (right, offset)] = pair
+                    && left == right
+                {
+                    path.push(PathStep::MapKey(*offset));
+                    issues.push(ValidationIssue::new(
+                        path.clone(),
+                        "unique map key",
+                        "duplicate map key",
+                        Some("semantically equivalent map keys".to_owned()),
+                    ));
+                    path.pop();
+                    return false;
+                }
+            }
+            for (offset, entry) in entries.iter().enumerate() {
+                path.push(PathStep::MapKey(offset));
+                let key_ok = check_map_keys(&entry.key, path, issues);
+                path.pop();
+                if !key_ok {
+                    return false;
+                }
+                path.push(PathStep::MapValue(offset));
+                let value_ok = check_map_keys(&entry.value, path, issues);
+                path.pop();
+                if !value_ok {
+                    return false;
+                }
+            }
+        },
+        Value::Array(values) => {
+            for (offset, value) in values.iter().enumerate() {
+                path.push(PathStep::ArrayItem(offset));
+                let ok = check_map_keys(value, path, issues);
+                path.pop();
+                if !ok {
+                    return false;
+                }
+            }
+        },
+        Value::Tag(_, value) => {
+            path.push(PathStep::TagInner);
+            let ok = check_map_keys(value, path, issues);
+            path.pop();
+            if !ok {
+                return false;
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+/// Canonical comparison form for RFC 8949 generic map-key equivalence.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum SemanticKey {
+    /// Integer key.
+    Integer(i128),
+    /// Floating-point numeric value.
+    Float(u64),
+    /// NaN significand, extended to binary64 width.
+    Nan(u64),
+    /// Simple value.
+    Simple(u8),
+    /// Byte string.
+    Bytes(Vec<u8>),
+    /// Text string.
+    Text(String),
+    /// Ordered sequence.
+    Array(Vec<SemanticKey>),
+    /// Sorted key-value pairs.
+    Map(Vec<(SemanticKey, SemanticKey)>),
+    /// Tag and its content.
+    Tag(u64, Box<SemanticKey>),
+}
+
+/// This is deliberately separate from CDDL equality-control comparison.
+fn semantic_key(value: &Value) -> SemanticKey {
+    match value {
+        Value::Integer(value) => SemanticKey::Integer(i128::from(*value)),
+        Value::Float(value) => {
+            let (number, significand) = match value {
+                Float::F16(value) | Float::F32(value) => {
+                    (
+                        f64::from(*value),
+                        u64::from(value.to_bits() & 0x7F_FFFF) << 29,
+                    )
+                },
+                Float::F64(value) => (*value, value.to_bits() & 0x000F_FFFF_FFFF_FFFF),
+            };
+            if number.is_nan() {
+                SemanticKey::Nan(significand)
+            } else {
+                SemanticKey::Float(if number == 0.0 { 0 } else { number.to_bits() })
+            }
+        },
+        Value::Bool(false) => SemanticKey::Simple(20),
+        Value::Bool(true) => SemanticKey::Simple(21),
+        Value::Null => SemanticKey::Simple(22),
+        Value::Undefined => SemanticKey::Simple(23),
+        Value::Simple(value) => SemanticKey::Simple(*value),
+        Value::Bytes(value) => SemanticKey::Bytes(value.clone()),
+        Value::Text(value) => SemanticKey::Text(value.clone()),
+        Value::Array(values) => SemanticKey::Array(values.iter().map(semantic_key).collect()),
+        Value::Map(entries) => {
+            let mut pairs: Vec<_> = entries
+                .iter()
+                .map(|entry| (semantic_key(&entry.key), semantic_key(&entry.value)))
+                .collect();
+            pairs.sort_unstable();
+            SemanticKey::Map(pairs)
+        },
+        Value::Tag(tag, value) => SemanticKey::Tag(*tag, Box::new(semantic_key(value))),
+    }
+}
+
 /// Compare CBOR values for equality-control validation.
 fn values_equal(
     lhs: &Value,
@@ -6714,6 +7899,563 @@ one-pq-private-key //= (-50 => bstr .size 32)
     }
 
     #[test]
+    fn map_key_index_followup() {
+        for (schema, cbor, valid) in [
+            (
+                &b"root = { 2*3 uint => bool }"[..],
+                &[0xA1, 0, 0xF5][..],
+                false,
+            ),
+            (
+                &b"root = { 2*3 uint => bool }"[..],
+                &[0xA2, 0, 0xF5, 1, 0xF5][..],
+                true,
+            ),
+            (
+                &b"root = { 2*3 uint => bool }"[..],
+                &[0xA3, 0, 0xF5, 1, 0xF5, 2, 0xF5][..],
+                true,
+            ),
+            (
+                &b"root = { 2*3 uint => bool }"[..],
+                &[0xA4, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5][..],
+                false,
+            ),
+            (
+                &b"root = { 1*2 uint => bool, uint => uint }"[..],
+                &[0xA2, 0, 1, 1, 0xF5][..],
+                true,
+            ),
+            (
+                &b"root = { 2*2 g } g = ( ? x: uint )"[..],
+                &[0xA0][..],
+                true,
+            ),
+        ] {
+            let issues = validate_schema_bytes("map_key_index_followup.cddl", schema, cbor);
+            assert_eq!(issues.is_empty(), valid, "{schema:?} {cbor:?}: {issues:#?}");
+        }
+        // Strictly ordered deterministic wire keys need not place equivalent
+        // semantic keys next to one another.
+        let issues = validate_schema_bytes(
+            "map_key_index_followup.cddl",
+            b"root = any .dtrm { * any => any }",
+            &[
+                0xA3, 0xF9, 0x00, 0x00, 0xF5, 0xF9, 0x3C, 0x00, 0xF5, 0xF9, 0x80, 0x00, 0xF5,
+            ],
+        );
+        assert_eq!(issues, vec![ValidationIssue::new(
+            vec![PathStep::DocItem(0), PathStep::MapKey(2)],
+            "unique map key",
+            "duplicate map key",
+            Some("semantically equivalent map keys".to_owned()),
+        )]);
+        let issues = validate_schema_bytes(
+            "map_key_index_followup.cddl",
+            b"root = any .dtrm { * any => any }",
+            &[0xA2, 0xF9, 0x00, 0x00, 0xF5, 0xF9, 0x3C, 0x00, 0xF5],
+        );
+        assert!(issues.is_empty(), "{issues:#?}");
+        // CDDL equality control still allows numeric equality across types.
+        let issues =
+            validate_schema_bytes("map_key_index_followup.cddl", b"root = float .eq 1", &[
+                0xF9, 0x3C, 0x00,
+            ]);
+        assert!(issues.is_empty(), "{issues:#?}");
+        for (cbor, valid) in [
+            (&[0xA2, 0x61, b'a', 1, 0x61, b'z', 2][..], true),
+            (&[0xA2, 0x61, b'z', 2, 0x61, b'a', 1][..], false),
+            (&[0xA2, 0x78, 1, b'a', 1, 0x61, b'z', 2][..], false),
+        ] {
+            let issues = validate_schema_bytes(
+                "map_key_index_followup.cddl",
+                b"root = any .dtrm { a: uint, z: uint }",
+                cbor,
+            );
+            assert_eq!(issues.is_empty(), valid, "{cbor:?}: {issues:#?}");
+        }
+        let cases: &[(&[u8], bool)] = &[
+            (&[0xA2, 0x01, 0xF5, 0x18, 0x01, 0xF4], false),
+            (&[0xA2, 0x01, 0xF5, 0xF9, 0x3C, 0x00, 0xF4], true),
+            (
+                &[
+                    0xA2, 0xF9, 0x3C, 0x00, 0xF5, 0xFA, 0x3F, 0x80, 0x00, 0x00, 0xF4,
+                ],
+                false,
+            ),
+            (
+                &[0xA2, 0xF9, 0x00, 0x00, 0xF5, 0xF9, 0x80, 0x00, 0xF4],
+                false,
+            ),
+            (
+                &[
+                    0xA2, 0xF9, 0x7E, 0x00, 0xF5, 0xFA, 0x7F, 0xC0, 0x00, 0x00, 0xF4,
+                ],
+                false,
+            ),
+            (
+                &[0xA2, 0xF9, 0x7E, 0x00, 0xF5, 0xF9, 0x7E, 0x01, 0xF4],
+                true,
+            ),
+            (&[0xA2, 0x81, 0x01, 0xF5, 0x81, 0x18, 0x01, 0xF4], false),
+            (
+                &[
+                    0xA2, 0xA2, 0x01, 0x02, 0x03, 0x04, 0xF5, 0xA2, 0x03, 0x04, 0x01, 0x02, 0xF4,
+                ],
+                false,
+            ),
+        ];
+        for (cbor, valid) in cases {
+            let issues = validate_schema_bytes(
+                "map_key_index_followup.cddl",
+                b"root = { * any => any }",
+                cbor,
+            );
+            assert_eq!(issues.is_empty(), *valid, "{cbor:?}: {issues:#?}");
+        }
+        for cbor in [
+            &[0xA2, 0x61, b'a', 1, 0x61, b'z', 0xF5][..],
+            &[0xA2, 0x61, b'z', 0xF5, 0x61, b'a', 1][..],
+        ] {
+            let issues = validate_schema_bytes(
+                "map_key_index_followup.cddl",
+                b"root = { a: uint, z: bool }",
+                cbor,
+            );
+            assert!(issues.is_empty(), "{cbor:?}: {issues:#?}");
+        }
+        for (schema, cbor) in [
+            (
+                &b"root = { uint => bool, uint => uint }"[..],
+                &[0xA2, 0, 1, 1, 0xF5][..],
+            ),
+            (
+                &b"root = { uint => bool, uint => uint }"[..],
+                &[0xA2, 1, 0xF5, 0, 1][..],
+            ),
+            (
+                &b"root = { (uint => bool, uint => bool) // (uint => uint, uint => bool) }"[..],
+                &[0xA2, 0, 1, 1, 0xF5][..],
+            ),
+        ] {
+            let issues = validate_schema_bytes("map_key_index_followup.cddl", schema, cbor);
+            assert!(issues.is_empty(), "{schema:?} {cbor:?}: {issues:#?}");
+        }
+        for cbor in [
+            &[0xA2, 0, 0xF5, 1, 0x61, b'x'][..],
+            &[0xA2, 1, 0x61, b'x', 0, 0xF5][..],
+        ] {
+            let (issues, warnings) = validate_schema_bytes_with_warnings(
+                "map_key_index_followup.cddl",
+                b"root = { uint => bool, uint => uint }",
+                cbor,
+            );
+            let notes = take_current_schema_notes();
+            assert!(warnings.is_empty(), "{warnings:#?}");
+            let bad_index = usize::from(cbor[1] != 1);
+            assert!(
+                issues.contains(&ValidationIssue::new(
+                    vec![PathStep::DocItem(0), PathStep::MapValue(bad_index)],
+                    "uint",
+                    "\"x\"",
+                    Some("builtin type check failed".to_owned()),
+                )),
+                "{issues:#?} {notes:#?}"
+            );
+            assert!(
+                !issues.iter().any(|issue| issue.expected == "bool"),
+                "{issues:#?}"
+            );
+        }
+        // The first alternative records a warning before its second member
+        // fails. Replaying the same map in a different alternative must not
+        // retain that warning or its value annotation.
+        for cbor in [
+            &[0xA2, 0, 0x41, 0x61, 1, 0xF5][..],
+            &[0xA2, 1, 0xF5, 0, 0x41, 0x61][..],
+        ] {
+            let (issues, warnings) = validate_schema_bytes_with_warnings(
+                "map_key_index_followup.cddl",
+                b"root = { (uint => (bstr .x-enc.abnfb \"unused\"), uint => uint) // (uint => bstr, uint => bool) }",
+                cbor,
+            );
+            let notes = take_current_schema_notes();
+            assert!(issues.is_empty(), "{issues:#?}");
+            assert!(warnings.is_empty(), "{warnings:#?}");
+            assert!(
+                notes.iter().all(|note| !note.text.contains("x-enc")),
+                "{notes:#?}"
+            );
+            let bytes_index = usize::from(cbor[1] != 0);
+            assert!(
+                notes.iter().any(|note| {
+                    note.path == vec![PathStep::DocItem(0), PathStep::MapValue(bytes_index)]
+                        && note.text.contains("bstr")
+                }),
+                "{notes:#?}"
+            );
+        }
+        let (issues, warnings) = validate_schema_bytes_with_warnings(
+            "map_key_index_followup.cddl",
+            b"root = { (uint => (bstr .x-enc.abnfb \"unused\"), uint => uint) // (uint => bstr, uint => bool) }",
+            &[0xA2, 0, 0x41, 0x61, 1, 1],
+        );
+        let notes = take_current_schema_notes();
+        assert!(issues.is_empty(), "{issues:#?}");
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert_eq!(warnings[0].path, vec![
+            PathStep::DocItem(0),
+            PathStep::MapValue(0)
+        ]);
+        assert!(warnings[0].text.contains("x-enc.abnfb"), "{warnings:#?}");
+        assert!(
+            notes.iter().any(|note| {
+                note.path == vec![PathStep::DocItem(0), PathStep::MapValue(0)]
+                    && note.text.contains("x-enc")
+            }),
+            "{notes:#?}"
+        );
+    }
+
+    #[test]
+    fn keyed_map_repetition() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => uint }",
+                &[
+                    0xB2, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                    16, 1, 0x61, b'x', 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => uint }",
+                &[0xA3, 0, 0xF5, 1, 1, 0x61, b'x', 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[
+                    0xB2, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                    16, 1, 0x61, b'x', 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => bool }",
+                &[0xA3, 0, 0xF5, 1, 1, 0x61, b'x', 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, ? tstr => uint }",
+                &[0xA3, 0, 0xF5, 1, 1, 0x61, b'x', 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[
+                    0xB0, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[0xA2, 0, 0xF5, 1, 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint }",
+                &[0xA2, 0, 0xF5, 1, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, uint => uint }",
+                &[0xA2, 0, 1, 1, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, uint => uint, uint => uint }",
+                &[0xA2, 0, 1, 1, 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[
+                    0xB0, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5, 15, 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[
+                    0xAF, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[0xA3, 0, 0xF5, 1, 1, 2, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, + uint => uint, 0 => bool }",
+                &[0xA2, 0, 0xF5, 1, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, * tstr => bool, 0 => bool }",
+                &[
+                    0xAF, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, * tstr => bool, 0 => bool }",
+                &[
+                    0xAF, 0, 0xF5, 1, 0xF5, 2, 0xF5, 3, 0xF5, 4, 0xF5, 5, 0xF5, 6, 0xF5, 7, 0xF5,
+                    8, 0xF5, 9, 0xF5, 10, 0xF5, 11, 0xF5, 12, 0xF5, 13, 0xF5, 14, 1,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, * uint => uint, 0 => bool }",
+                &[0xA2, 0, 0xF5, 1, 1],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, + tstr => bool, 0 => bool }",
+                &[0xA1, 0, 0xF5],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, + tstr => bool, 0 => bool }",
+                &[0xA2, 0, 0xF5, 0x61, b'a', 0xF5],
+                true,
+            ),
+            (b"root = { * uint => any }", &[0xA0], true),
+            (b"root = { * uint => any }", &[0xA1, 0x01, 0xF6], true),
+            (
+                b"root = { * uint => any }",
+                &[0xA2, 0x01, 0xF6, 0x02, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => any }",
+                &[0xA1, 0x61, b'a', 0x01],
+                false,
+            ),
+            (
+                b"root = { * uint => bool }",
+                &[0xA2, 0x01, 0xF5, 0x02, 0x01],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => uint }",
+                &[
+                    0xAF, 0x00, 0x01, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => uint }",
+                &[
+                    0xA9, 0x00, 0x01, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool }",
+                &[
+                    0xA8, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5, 0x06, 0xF5,
+                    0x07, 0xF5, 0x08, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0xF5,
+                ],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => bool }",
+                &[
+                    0xAF, 0x00, 0xF5, 0x01, 0xF5, 0x02, 0xF5, 0x03, 0xF5, 0x04, 0xF5, 0x05, 0xF5,
+                    0x06, 0xF5, 0x07, 0xF5, 0x08, 0xF5, 0x09, 0xF5, 0x0A, 0xF5, 0x0B, 0xF5, 0x0C,
+                    0xF5, 0x0D, 0xF5, 0x0E, 0x01,
+                ],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA3, 0x00, 0xF5, 0x01, 0x01, 0x02, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA2, 0x00, 0xF5, 0x01, 0xF5],
+                true,
+            ),
+            (
+                b"root = { + uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA2, 0x00, 0xF5, 0x01, 0x01],
+                false,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => uint }",
+                &[0xA2, 0x00, 0xF5, 0x02, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, * tstr => bool }",
+                &[0xA2, 0x00, 0xF5, 0x61, b'a', 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, ? 1 => bool }",
+                &[0xA2, 0x00, 0xF5, 0x01, 0xF5],
+                true,
+            ),
+            (
+                b"root = { * uint => bool, 0 => bool, 0 => bool }",
+                &[0xA1, 0x00, 0xF5],
+                false,
+            ),
+            (b"root = { + uint => bool }", &[0xA0], false),
+            (
+                b"root = { + uint => bool }",
+                &[0xA2, 0x01, 0xF5, 0x02, 0xF4],
+                true,
+            ),
+            (
+                b"root = { * (1..2) => bool }",
+                &[0xA2, 0x01, 0xF5, 0x02, 0xF4],
+                true,
+            ),
+            (b"root = { * (1..2) => bool }", &[0xA1, 0x03, 0xF5], false),
+            (
+                b"root = { * uint => bool, 1 => uint }",
+                &[0xA1, 0x01, 0x01],
+                true,
+            ),
+        ];
+        for (schema, cbor, valid) in cases {
+            let issues = validate_schema_bytes("keyed_map_repetition.cddl", schema, cbor);
+            assert!(
+                issues.iter().all(|issue| !issue.inconclusive),
+                "{schema:?} {cbor:?}: {issues:#?}"
+            );
+            assert_eq!(
+                issues.is_empty(),
+                *valid,
+                "{schema:?} {cbor:?}: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uuidv7_nested_root_constraints() {
+        let schemas: &[&[u8]] = &[
+            br"
+root = [ bstr .cbor headers ]
+headers = { ver: uuid }
+uuid = bstr .abnfb uuid-grammar
+uuid-grammar = 'UUIDv7 = 6OCTET %x70-7F OCTET %x80-BF 7OCTET'
+",
+            br"
+root = [ uint, [ tstr, uuid, uint ] ]
+uuid = bstr .abnfb uuid-grammar
+uuid-grammar = 'UUIDv7 = 6OCTET %x70-7F OCTET %x80-BF 7OCTET'
+",
+        ];
+        for (shape, schema) in schemas.iter().enumerate() {
+            for (version, variant, valid) in
+                [(0x70, 0x80, true), (0x40, 0x80, false), (0x70, 0x40, false)]
+            {
+                let mut uuid = [0u8; 16];
+                uuid[6] = version;
+                uuid[8] = variant;
+                let mut cbor = if shape == 0 {
+                    vec![0x81, 0x56, 0xA1, 0x63, b'v', b'e', b'r', 0x50]
+                } else {
+                    vec![0x82, 0x00, 0x83, 0x61, b'x', 0x50]
+                };
+                cbor.extend_from_slice(&uuid);
+                if shape == 1 {
+                    cbor.push(0x00);
+                }
+                let issues = validate_schema_bytes("uuidv7_nested_root.cddl", schema, &cbor);
+                assert!(
+                    issues.iter().all(|issue| !issue.inconclusive),
+                    "{issues:#?}"
+                );
+                assert_eq!(
+                    issues.is_empty(),
+                    valid,
+                    "shape {shape}, version {version:x}, variant {variant:x}: {issues:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn validate_accepts_named_bstr_type_memberkey() {
         // RFC 8610 §3.5.2: an unquoted identifier on the LHS of `=>` is a
         // TYPE, not a bareword literal. `buuidv4 => any` must match a map
@@ -6917,6 +8659,334 @@ ml-dsa-65 = -49
     }
 
     #[test]
+    fn optional_bare_map_group_members() {
+        use std::fmt::Write as _;
+        let optional = b"root = { costs, ? salt: uint }\ncosts = ( ? v: uint, ? m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA0][..], true),
+            (&[0xA1, 0x61, b'v', 0x01][..], true),
+            (&[0xA1, 0x64, b's', b'a', b'l', b't', 0x01][..], true),
+            (&[0xA1, 0x61, b'v', 0xF5][..], false),
+            (&[0xA1, 0x61, b'x', 0x01][..], false),
+        ] {
+            let issues = validate_schema_bytes("optional_group.cddl", optional, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let alternatives = b"root = { costs }\ncosts = ( ? v: uint // m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA0][..], true),
+            (&[0xA1, 0x61, b'v', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0xF5][..], false),
+            (&[0xA1, 0x61, b'x', 0x01][..], false),
+        ] {
+            let issues = validate_schema_bytes("alternative_group.cddl", alternatives, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let sibling = b"root = { costs, m: uint }\ncosts = ( ? v: uint // m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA1, 0x61, b'm', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0xF5][..], false),
+            (&[0xA2, 0x61, b'm', 0x01, 0x61, b'x', 0x01][..], false),
+        ] {
+            let issues = validate_schema_bytes("sibling_group.cddl", sibling, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let optional_sibling = b"root = { costs, m: uint }\ncosts = ( ? m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA1, 0x61, b'm', 0x01][..], true),
+            (&[0xA1, 0x61, b'm', 0xF5][..], false),
+            (&[0xA2, 0x61, b'm', 0x01, 0x61, b'x', 0x01][..], false),
+            (&[0xA0][..], false),
+        ] {
+            let issues = validate_schema_bytes("optional_sibling.cddl", optional_sibling, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+        let optional_consume = b"root = { costs }\ncosts = ( ? m: uint )\n";
+        let issues = validate_schema_bytes("optional_consume.cddl", optional_consume, &[
+            0xA1, 0x61, b'm', 0x01,
+        ]);
+        assert!(issues.is_empty(), "{issues:#?}");
+
+        for (occurrence, sibling_required, bytes, valid) in [
+            ("?", true, &[0xA1, 0x61, b'm', 1][..], true),
+            ("?", false, &[0xA1, 0x61, b'm', 1][..], true),
+            ("?", true, &[0xA1, 0x61, b'm', 0xF5][..], false),
+            ("?", true, &[0xA2, 0x61, b'm', 1, 0x61, b'x', 1][..], false),
+            ("?", true, &[0xA0][..], false),
+            ("", true, &[0xA1, 0x61, b'm', 1][..], false),
+            ("*", true, &[0xA1, 0x61, b'm', 1][..], true),
+            ("+", true, &[0xA1, 0x61, b'm', 1][..], false),
+        ] {
+            let sibling = if sibling_required { ", m: uint" } else { "" };
+            let schema = format!(
+                "root = {{ costs{sibling} }}\ncosts = ( {occurrence} inner )\ninner = ( m: uint )\n"
+            );
+            let issues = validate_schema_bytes("nested_occurrence.cddl", schema.as_bytes(), bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "{schema} {bytes:02x?}: {issues:#?}"
+            );
+        }
+
+        for (occurrence, sibling, bytes, valid) in [
+            ("+", "", &[0xA0][..], true),
+            ("+", "", &[0xA1, 0x61, b'm', 1][..], true),
+            ("+", ", m: uint", &[0xA1, 0x61, b'm', 1][..], true),
+            ("+", "", &[0xA1, 0x61, b'm', 0xF5][..], false),
+            ("+", "", &[0xA1, 0x61, b'x', 1][..], false),
+            ("*", "", &[0xA0][..], true),
+            ("?", "", &[0xA0][..], true),
+        ] {
+            let schema = format!(
+                "root = {{ costs{sibling} }}\ncosts = ( {occurrence} inner )\ninner = ( ? m: uint )\n"
+            );
+            let issues = validate_schema_bytes("nullable_repeat.cddl", schema.as_bytes(), bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "{schema} {bytes:02x?}: {issues:#?}"
+            );
+        }
+
+        let required = b"root = { costs }\ncosts = ( v: uint, ? m: uint )\n";
+        for (bytes, valid) in [
+            (&[0xA0][..], false),
+            (&[0xA1, 0x61, b'm', 0x01][..], false),
+            (&[0xA1, 0x61, b'v', 0x01][..], true),
+        ] {
+            let issues = validate_schema_bytes("required_group.cddl", required, bytes);
+            assert_eq!(issues.is_empty(), valid, "{bytes:02x?}: {issues:#?}");
+        }
+
+        let mut schema = String::from("root = { ");
+        for i in 0..13 {
+            write!(schema, "g{i}, ").unwrap();
+        }
+        for i in 0..13 {
+            write!(schema, "x{i}: uint, ").unwrap();
+        }
+        schema.push_str("}\n");
+        for i in 0..13 {
+            writeln!(schema, "g{i} = ( x{i}: uint // ? y{i}: uint )").unwrap();
+        }
+        let mut bytes = vec![0xAD];
+        for i in 0..13 {
+            let key = format!("x{i}");
+            bytes.push(0x60 + u8::try_from(key.len()).unwrap());
+            bytes.extend_from_slice(key.as_bytes());
+            bytes.push(1);
+        }
+        let issues = validate_schema_bytes("replay_boundary.cddl", schema.as_bytes(), &bytes);
+        assert!(issues.is_empty(), "{issues:#?}");
+        let mut wrong = bytes.clone();
+        *wrong.last_mut().unwrap() = 0xF5;
+        let issues = validate_schema_bytes("replay_wrong.cddl", schema.as_bytes(), &wrong);
+        assert_ne!(issues, Vec::<super::ValidationIssue>::new());
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| issue.found.contains("limit exhausted"))
+        );
+
+        let mut extra = bytes.clone();
+        extra[0] = 0xAE;
+        extra.extend_from_slice(&[0x61, b'z', 1]);
+        let issues = validate_schema_bytes("replay_extra.cddl", schema.as_bytes(), &extra);
+        assert_ne!(issues, Vec::<super::ValidationIssue>::new());
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| issue.found.contains("limit exhausted"))
+        );
+
+        let nested_schema = write_temp_file("nested_budget.cddl", b"root = { a: { b: uint } }\n");
+        let compiled = CompiledCDDL::compile(&nested_schema, None::<&Path>).unwrap();
+        let definitions = collect_definitions(&compiled.complete_nodes);
+        let document = Document::parse(&[0xA1, 0x61, b'a', 0xA1, 0x61, b'b', 1]).unwrap();
+        let issues =
+            super::validate_document_with_map_limit(&compiled, &definitions, "root", &document, 1);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].found, "map replay limit exhausted");
+        let issues =
+            super::validate_document_with_map_limit(&compiled, &definitions, "root", &document, 2);
+        assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
+    fn generic_array_alternatives() {
+        let schema = b"root = choice<uint>\nchoice<T> = [T] / [T, T] / [T, T, T] / #6.42([T, T])\n";
+        for (bytes, valid) in [
+            (&[0x81, 0x01][..], true),
+            (&[0x82, 0x01, 0x02][..], true),
+            (&[0x83, 0x01, 0x02, 0x03][..], true),
+            (&[0xD8, 0x2A, 0x82, 0x01, 0x02][..], true),
+            (&[0x80][..], false),
+            (&[0x84, 0x01, 0x02, 0x03, 0x04][..], false),
+            (&[0x82, 0x01, 0xF5][..], false),
+            (&[0xD8, 0x2B, 0x82, 0x01, 0x02][..], false),
+            (&[0xD8, 0x2A, 0x81, 0x01][..], false),
+            (&[0xD8, 0x2A, 0x82, 0x01, 0xF5][..], false),
+        ] {
+            let issues = validate_schema_bytes("generic_array_alternatives.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_repeated_deterministic_scalar_choices() {
+        let schema = b"root = [ + name ]\nname = any .dtrm (bstr / tstr)\n";
+        for (bytes, valid) in [
+            (&[0x82, 0x61, b'a', 0x41, b'b'][..], true),
+            (&[0x82, 0x41, b'a', 0x61, b'b'][..], true),
+            (&[0x81, 0x60][..], true),
+            (&[0x80][..], false),
+            (&[0x82, 0x61, b'a', 0x01][..], false),
+            (&[0x81, 0x18, 0x01][..], false),
+            (&[0x81, 0x78, 0x01, b'a'][..], false),
+        ] {
+            let issues = validate_schema_bytes("repeated_deterministic.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn certificate_name_byte_labels() {
+        let schema = b"root = any .dtrm { name: [* label] }\nlabel = any .dtrm (bstr / tstr)\n";
+        for (bytes, valid) in [
+            (&[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x80][..], true),
+            (
+                &[
+                    0xA1, 0x64, b'n', b'a', b'm', b'e', 0x83, 0x40, 0x42, 0xFF, 0x1C, 0x61, b'a',
+                ][..],
+                true,
+            ),
+            (&[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x81, 0x01][..], false),
+            (&[0xB8, 0x01, 0x64, b'n', b'a', b'm', b'e', 0x80][..], false),
+            (&[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x98, 0x00][..], false),
+            (
+                &[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x81, 0x58, 0x01, 0xFF][..],
+                false,
+            ),
+        ] {
+            let issues = validate_schema_bytes("certificate_name.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_outer_tag_heads() {
+        let schema = b"root = any .dtrm #6.34500(any)\n";
+        for (bytes, valid) in [
+            (&[0xD9, 0x86, 0xC4, 0x01][..], true),
+            (&[0xDA, 0x00, 0x00, 0x86, 0xC4, 0x01][..], false),
+            (&[0xD9, 0x86, 0xC4, 0x18, 0x01][..], false),
+            (&[0xD9, 0x86, 0xC4, 0x02][..], true),
+        ] {
+            let issues = validate_schema_bytes("deterministic_outer_tag.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+        let ordinary = validate_schema_bytes("ordinary_tag.cddl", b"root = #6.34500(any)\n", &[
+            0xDA, 0x00, 0x00, 0x86, 0xC4, 0x01,
+        ]);
+        assert!(ordinary.is_empty(), "{ordinary:#?}");
+    }
+
+    #[test]
+    fn opaque_x_sign_annotation() {
+        let schema = b"root = (bstr .size 2) .x-sign uint\n";
+        for (bytes, valid) in [
+            (&[0x42, 0x00, 0x01][..], true),
+            (&[0x42, 0xFE, 0xFF][..], true),
+            (&[0x41, 0x00][..], false),
+            (&[0x43, 0x00, 0x01, 0x02][..], false),
+            (&[0x62, b'a', b'b'][..], false),
+        ] {
+            let issues = validate_schema_bytes("opaque_sign.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_x_sign_within_parity() {
+        for (index, (schema, conflict)) in [
+            ("root = (bstr .x-sign uint) .within bstr\n", false),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-sign any)\n",
+                false,
+            ),
+            (
+                "root = (bstr .x-sign any) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-hash uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-hash uint) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-enc uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-enc uint) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-sign uint) .within (bstr .x-compressed uint)\n",
+                true,
+            ),
+            (
+                "root = (bstr .x-compressed uint) .within (bstr .x-sign uint)\n",
+                true,
+            ),
+            ("root = (bstr .x-sign uint) .within tstr\n", true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = write_temp_file(&format!("sign_within_{index}.cddl"), schema.as_bytes());
+            let compiled = CompiledCDDL::compile(&path, None::<&Path>).expect("schema compiles");
+            assert_eq!(
+                compiled
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == "E030"),
+                *conflict,
+                "{schema}: {:#?}",
+                compiled.warnings
+            );
+        }
+    }
+
+    #[test]
     fn validate_accepts_argon2id_style_hash_and_ordering_ctlops() {
         let schema = br"
 root = any .dtrm (tagged / untagged)
@@ -6991,6 +9061,93 @@ MIN = 2
         ]);
 
         assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
+    fn validate_repeated_mixed_map_group_choices() {
+        let schema = b"root = { + ( a: uint // b: tstr ) }\n";
+        for cbor in [
+            &[0xA1, 0x61, b'a', 0x01][..],
+            &[0xA1, 0x61, b'b', 0x61, b'x'][..],
+            &[0xA2, 0x61, b'a', 0x01, 0x61, b'b', 0x61, b'x'][..],
+            &[0xA2, 0x61, b'b', 0x61, b'x', 0x61, b'a', 0x01][..],
+        ] {
+            let issues = validate_schema_bytes("mixed_map_choices.cddl", schema, cbor);
+            assert!(issues.is_empty(), "{cbor:02x?}: {issues:#?}");
+        }
+        for cbor in [
+            &[0xA0][..],
+            &[0xA1, 0x61, b'a', 0x61, b'x'][..],
+            &[0xA1, 0x61, b'b', 0x01][..],
+            &[0xA1, 0x61, b'c', 0x01][..],
+            &[0xA2, 0x61, b'a', 0x01, 0x61, b'c', 0x01][..],
+            &[0xA2, 0x61, b'a', 0x01, 0x61, b'b', 0x01][..],
+        ] {
+            let issues = validate_schema_bytes("mixed_map_choices.cddl", schema, cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
+    }
+
+    #[test]
+    fn validate_location_wrapper_rejects_non_map() {
+        let schema = b"root = [ priority: int, security: uint, loc: { + ( bstr => any ) } ]\n";
+        for cbor in [
+            &[0x83, 0x00, 0x01, 0xA1, 0x41, b'a', 0x01][..],
+            &[0x83, 0x00, 0x01, 0xA2, 0x41, b'a', 0x01, 0x41, b'b', 0xA0][..],
+        ] {
+            let issues = validate_schema_bytes("location_wrapper.cddl", schema, cbor);
+            assert!(issues.is_empty(), "{cbor:02x?}: {issues:#?}");
+        }
+        for cbor in [
+            &[0x83, 0x00, 0x01, 0x00][..],
+            &[0x83, 0x00, 0x01, 0x41, b'a'][..],
+            &[0x83, 0x00, 0x01, 0x80][..],
+            &[0x83, 0x00, 0x01, 0xF6][..],
+            &[0x83, 0x00, 0x01, 0xA0][..],
+            &[0x83, 0x00, 0x01, 0xA1, 0x61, b'a', 0x01][..],
+        ] {
+            let issues = validate_schema_bytes("location_wrapper.cddl", schema, cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
+    }
+
+    #[test]
+    fn validate_member_bare_integer_range_boundaries() {
+        let schema = b"root = [ value: 2..5 ]\n";
+        for value in 2..=5 {
+            let cbor = [0x81, value];
+            let issues = validate_schema_bytes("member_range.cddl", schema, &cbor);
+            assert!(issues.is_empty(), "{value}: {issues:#?}");
+        }
+        for cbor in [
+            &[0x81, 0x01][..],
+            &[0x81, 0x06][..],
+            &[0x81, 0x21][..],
+            &[0x81, 0x61, b'3'][..],
+            &[0x81, 0xF6][..],
+        ] {
+            let issues = validate_schema_bytes("member_range.cddl", schema, cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
+
+        let schema = b"root = { value: 2..5 }\n";
+        for value in 2..=5 {
+            let cbor = [0xA1, 0x65, b'v', b'a', b'l', b'u', b'e', value];
+            let issues = validate_schema_bytes("map_member_range.cddl", schema, &cbor);
+            assert!(issues.is_empty(), "{value}: {issues:#?}");
+        }
+        for value in [
+            &[0x01][..],
+            &[0x06][..],
+            &[0x21][..],
+            &[0x61, b'3'][..],
+            &[0xF6][..],
+        ] {
+            let mut cbor = vec![0xA1, 0x65, b'v', b'a', b'l', b'u', b'e'];
+            cbor.extend_from_slice(value);
+            let issues = validate_schema_bytes("map_member_range.cddl", schema, &cbor);
+            assert!(!issues.is_empty(), "{cbor:02x?} unexpectedly passed");
+        }
     }
 
     #[test]
@@ -7091,19 +9248,37 @@ headers = ( protected: bstr .size 0, unprotected: {} )
     }
 
     #[test]
-    fn validate_non_sequence_root_rejects_top_level_sequence() {
-        let issues = validate_schema_bytes(
-            "non_sequence_root.cddl",
-            b"root = [ bstr .size 0, {} ]\n",
-            &[0x40, 0xA0],
+    fn validate_single_root_trailing_items_diagnostic() {
+        let schema = b"root = uint\n";
+        let issues = validate_schema_bytes("single_root.cddl", schema, &[0x01]);
+        assert!(issues.is_empty(), "{issues:#?}");
+        let issues = validate_schema_bytes("single_root.cddl", schema, &[0x40]);
+        assert!(
+            !issues.is_empty(),
+            "invalid single item unexpectedly passed"
         );
 
-        assert!(!issues.is_empty(), "top-level sequence unexpectedly passed");
+        for input in [&[0x01, 0x02][..], &[0x01, 0x02, 0x03][..]] {
+            let issues = validate_schema_bytes("single_root.cddl", schema, input);
+            assert_eq!(issues.len(), 1, "{issues:#?}");
+            assert_eq!(issues[0].expected, "a single top-level CBOR item");
+            assert_eq!(issues[0].found, format!("{} top-level items", input.len()));
+            assert_eq!(
+                issues[0].message.as_deref(),
+                Some("extra top-level CBOR items after the first item")
+            );
+        }
+
+        let sequence = b"root = any .cborseq [ uint, tstr ]\n";
+        let issues = validate_schema_bytes("sequence_root.cddl", sequence, &[0x01, 0x61, b'a']);
+        assert!(issues.is_empty(), "{issues:#?}");
+        let issues = validate_schema_bytes("sequence_root.cddl", sequence, &[0x01, 0x02]);
+        assert!(!issues.is_empty(), "invalid sequence unexpectedly passed");
+        let issues =
+            validate_schema_bytes("sequence_root.cddl", sequence, &[0x01, 0x61, b'a', 0x02]);
         assert!(
-            issues.iter().any(|issue| {
-                issue.message.as_deref() == Some("CBOR sequence validation is not yet implemented")
-            }),
-            "{issues:#?}"
+            !issues.is_empty(),
+            "sequence with extra item unexpectedly passed"
         );
     }
 
@@ -7160,6 +9335,133 @@ headers = ( protected: bstr .size 0, unprotected: {} )
         );
 
         assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
+    fn validate_x_brotli_rejects_malformed_stream_regression() {
+        let issues =
+            validate_schema_bytes("brotli_malformed.cddl", b"root = bstr .x-brotli uint\n", &[
+                0x41, 0xFF,
+            ]);
+        assert!(!issues.is_empty(), "malformed Brotli stream was accepted");
+    }
+
+    #[test]
+    #[allow(clippy::assert_is_empty)]
+    fn validate_x_brotli_contract_regression() {
+        let check = |schema: &[u8], stream: &[u8]| {
+            let mut carrier = vec![0x40 + u8::try_from(stream.len()).unwrap()];
+            carrier.extend_from_slice(stream);
+            validate_schema_bytes("brotli_contract.cddl", schema, &carrier)
+        };
+        let valid = [0x0B, 0x00, 0x80, 0x01, 0x03];
+        assert!(check(b"root = bstr .x-brotli uint\n", &valid).is_empty());
+        assert!(!check(b"root = bstr .x-brotli tstr\n", &valid).is_empty());
+        let invalid_carrier =
+            validate_schema_bytes("brotli_non_bytes.cddl", b"root = bstr .x-brotli uint\n", &[
+                0x01,
+            ]);
+        assert!(!invalid_carrier.is_empty(), "non-byte carrier was accepted");
+        assert!(check(b"root = (bstr .size 5) .x-brotli uint\n", &valid).is_empty());
+        assert!(!check(b"root = (bstr .size 4) .x-brotli uint\n", &valid).is_empty());
+        assert!(!check(b"root = bstr .x-brotli uint\n", &valid[..4]).is_empty());
+        let mut trailing = valid.to_vec();
+        trailing.extend_from_slice(&valid);
+        assert!(!check(b"root = bstr .x-brotli uint\n", &trailing).is_empty());
+        let mut trailing_byte = valid.to_vec();
+        trailing_byte.push(0xFF);
+        assert!(!check(b"root = bstr .x-brotli uint\n", &trailing_byte).is_empty());
+        let empty = [0x3B];
+        assert!(!check(b"root = bstr .x-brotli uint\n", &empty).is_empty());
+        let invalid_trailing_item = [0x8B, 0x00, 0x80, 0x01, 0xFF, 0x03];
+        assert!(!check(b"root = bstr .x-brotli uint\n", &invalid_trailing_item).is_empty());
+        let invalid_cbor = [0x0B, 0x00, 0x80, 0xFF, 0x03];
+        let two_items = [0x8B, 0x00, 0x80, 0x01, 0x02, 0x03];
+        assert!(!check(b"root = bstr .x-brotli uint\n", &two_items).is_empty());
+        let canonical_map = [0x0B, 0x02, 0x80, 0xA2, 0x01, 0x01, 0x02, 0x02, 0x03];
+        let unordered_map = [0x0B, 0x02, 0x80, 0xA2, 0x02, 0x02, 0x01, 0x01, 0x03];
+        let schema = b"root = bstr .x-brotli (any .dtrm { * uint => uint })\n";
+        assert!(check(schema, &canonical_map).is_empty());
+        assert!(!check(schema, &unordered_map).is_empty());
+        let schema_path = write_temp_file("brotli_limits.cddl", b"root = bstr .x-brotli uint\n");
+        let compiled = CompiledCDDL::compile(&schema_path, None::<&Path>).unwrap();
+        let definitions = collect_definitions(&compiled.complete_nodes);
+        let document = Document::parse(&[0x45, 0x0B, 0x00, 0x80, 0x01, 0x03]).unwrap();
+        let run = |input, output, steps, max_depth| {
+            super::BROTLI_BUDGET.with_borrow_mut(|budget| {
+                *budget = super::BrotliBudget {
+                    input,
+                    output,
+                    steps,
+                    depth: 0,
+                    max_depth,
+                    exhausted: false,
+                };
+            });
+            super::MAP_REPLAY_BUDGET.with_borrow_mut(|budget| *budget = (16_384, false));
+            let issues = super::validate_document_inner(&compiled, &definitions, "root", &document);
+            (
+                issues,
+                super::BROTLI_BUDGET.with_borrow(|budget| budget.exhausted),
+            )
+        };
+        let (issues, exhausted) = run(5, 1, 1, 1);
+        assert!(issues.is_empty() && !exhausted, "{issues:?}");
+        for limits in [(4, 1, 1, 1), (5, 0, 1, 1), (5, 1, 0, 1), (5, 1, 1, 0)] {
+            assert!(run(limits.0, limits.1, limits.2, limits.3).1);
+        }
+        let nested_schema = write_temp_file(
+            "brotli_nested_limits.cddl",
+            b"root = bstr .x-brotli (bstr .x-brotli uint)\n",
+        );
+        let nested = CompiledCDDL::compile(&nested_schema, None::<&Path>).unwrap();
+        let nested_defs = collect_definitions(&nested.complete_nodes);
+        let nested_doc = Document::parse(&[
+            0x4A, 0x8B, 0x02, 0x80, 0x45, 0x0B, 0x00, 0x80, 0x01, 0x03, 0x03,
+        ])
+        .unwrap();
+        for (input, output, steps, depth, expected) in [
+            (15, 7, 2, 2, false),
+            (14, 7, 2, 2, true),
+            (15, 6, 2, 2, true),
+            (15, 7, 1, 2, true),
+            (15, 7, 2, 1, true),
+        ] {
+            super::BROTLI_BUDGET.with_borrow_mut(|budget| {
+                *budget = super::BrotliBudget {
+                    input,
+                    output,
+                    steps,
+                    depth: 0,
+                    max_depth: depth,
+                    exhausted: false,
+                };
+            });
+            let nested_issues =
+                super::validate_document_inner(&nested, &nested_defs, "root", &nested_doc);
+            let exhausted = super::BROTLI_BUDGET.with_borrow(|budget| budget.exhausted);
+            assert_eq!(exhausted, expected, "{nested_issues:?}");
+            if !expected {
+                assert!(nested_issues.is_empty(), "{nested_issues:?}");
+            }
+        }
+        let alt_schema = write_temp_file(
+            "brotli_alternative_limits.cddl",
+            b"root = (bstr .x-brotli uint) / bstr\n",
+        );
+        let alt = CompiledCDDL::compile(&alt_schema, None::<&Path>).unwrap();
+        let alt_defs = collect_definitions(&alt.complete_nodes);
+        super::BROTLI_BUDGET.with_borrow_mut(|budget| {
+            *budget = super::BrotliBudget {
+                input: 4,
+                ..super::BrotliBudget::default()
+            };
+        });
+        drop(super::validate_document_inner(
+            &alt, &alt_defs, "root", &document,
+        ));
+        assert!(super::BROTLI_BUDGET.with_borrow(|budget| budget.exhausted));
+        assert!(!check(b"root = bstr .x-brotli uint\n", &invalid_cbor).is_empty());
     }
 
     #[test]
@@ -7401,6 +9703,51 @@ headers = ( protected: bstr .size 0, unprotected: {} )
     }
 
     #[test]
+    fn aliased_import_resolves_unaliased_dependency_regression() {
+        let dir = write_temp_dir_tree(&["aliased_import_unaliased_dependency"]);
+        write_cddl(&dir, "leaf.cddl", b"leaf = uint\n");
+        let middle = write_cddl(
+            &dir,
+            "middle.cddl",
+            b"middle = leaf\n;# import \"./leaf.cddl\"\n",
+        );
+        let outer = write_cddl(
+            &dir,
+            "outer.cddl",
+            b"root = lib.middle\n;# import \"./middle.cddl\" as lib\n",
+        );
+        let good = write_cbor(&dir, "good.cbor", &cbor_integer(42));
+        let bad = write_cbor(&dir, "bad.cbor", &[0x61, b'x']);
+        assert!(exec(&middle, Some(&good), false, false, false, None, true));
+        assert!(exec(&outer, Some(&good), false, false, false, None, true));
+        assert!(!exec(&outer, Some(&bad), false, false, false, None, true));
+        write_cddl(&dir, "leaf.cddl", b"leaf = missing\n");
+        assert!(!exec(&outer, Some(&good), false, false, false, None, true));
+    }
+
+    #[test]
+    fn transitive_named_import_dependencies_regression() {
+        let dir = write_temp_dir_tree(&["transitive_named_import_dependencies"]);
+        write_cddl(&dir, "leaf.cddl", b"leaf = uint\n");
+        write_cddl(
+            &dir,
+            "middle.cddl",
+            b"middle = [leaf]\n;# import leaf from \"./leaf.cddl\"\n",
+        );
+        let outer = write_cddl(
+            &dir,
+            "outer.cddl",
+            b"root = middle\n;# import middle from \"./middle.cddl\"\n",
+        );
+        let good = write_cbor(&dir, "good.cbor", &[0x81, 0x01]);
+        let bad = write_cbor(&dir, "bad.cbor", &[0x81, 0x61, b'x']);
+        assert!(exec(&outer, Some(&good), false, false, false, None, true));
+        assert!(!exec(&outer, Some(&bad), false, false, false, None, true));
+        write_cddl(&dir, "leaf.cddl", b"leaf = missing\n");
+        assert!(!exec(&outer, Some(&good), false, false, false, None, true));
+    }
+
+    #[test]
     fn type_override_detailed_dump_uses_selected_root() {
         let dir = write_temp_dir_tree(&["detailed"]);
         let schema = write_cddl(&dir, "schema.cddl", b"root = payload\npayload = 2\n");
@@ -7554,6 +9901,56 @@ headers = ( protected: bstr .size 0, unprotected: {} )
                 explicit: true
             } if name == "member"
         ));
+    }
+
+    #[test]
+    fn selected_map_group_requires_whole_item_wrapper() {
+        let dir = write_temp_dir_tree(&["selected_map_group_wrapper"]);
+        let schema = write_cddl(
+            &dir,
+            "schema.cddl",
+            b"wrapper = { member }\nmember = ( key: uint )\n",
+        );
+        let valid = write_cbor(&dir, "valid.cbor", &[0xA1, 0x63, b'k', b'e', b'y', 0x01]);
+        let invalid = write_cbor(&dir, "invalid.cbor", &[0xA1, 0x63, b'k', b'e', b'y', 0x20]);
+        assert!(exec(
+            &schema,
+            Some(&valid),
+            false,
+            false,
+            false,
+            Some("wrapper"),
+            true
+        ));
+        assert!(!exec(
+            &schema,
+            Some(&invalid),
+            false,
+            false,
+            false,
+            Some("wrapper"),
+            true
+        ));
+        assert!(!exec(
+            &schema,
+            Some(&valid),
+            false,
+            false,
+            false,
+            Some("member"),
+            true
+        ));
+
+        let compiled = CompiledCDDL::compile(&schema, None::<&Path>).expect("schema compiles");
+        let err = resolve_validation_root(&compiled, &schema, Some("member"))
+            .expect_err("a group is not a complete item");
+        assert!(matches!(err, RootSelectionError::IndefiniteRoot {
+            explicit: true,
+            ..
+        }));
+        let rendered = format_root_selection_error(&err, &schema);
+        assert!(rendered.contains("wrapper = { member }"), "{rendered}");
+        assert!(rendered.contains("--type wrapper"), "{rendered}");
     }
 
     #[test]
@@ -8678,6 +11075,98 @@ headers = ( protected: bstr .size 0, unprotected: {} )
 
         let out = validate_schema_bytes("range_out.cddl", b"root = 0..32\n", &[0x18, 33]);
         assert!(!out.is_empty(), "33 must be rejected by 0..32");
+    }
+
+    #[test]
+    fn validate_named_group_scalar_choices() {
+        let schema = b"root = &codes\ncodes = ( a: 0, b: 1 )\n";
+        for (cbor, valid) in [
+            (&[0x00][..], true),
+            (&[0x01][..], true),
+            (&[0x02][..], false),
+            (&[0x81, 0x00][..], false),
+        ] {
+            let issues = validate_schema_bytes("named-group-choice.cddl", schema, cbor);
+            assert_eq!(issues.is_empty(), valid, "{cbor:?}: {issues:#?}");
+        }
+        let nested_schema = b"root = &codes\ncodes = ( (a: 0, b: 1) )\n";
+        for (cbor, valid) in [
+            (&[0x00][..], true),
+            (&[0x01][..], true),
+            (&[0x02][..], false),
+            (&[0x81, 0x00][..], false),
+        ] {
+            let issues = validate_schema_bytes("nested-group-choice.cddl", nested_schema, cbor);
+            assert_eq!(issues.is_empty(), valid, "{cbor:?}: {issues:#?}");
+        }
+    }
+
+    #[test]
+    fn validate_scalar_literal_alternatives_in_any_order() {
+        for schema in [
+            &b"root = 0 / 1 / 2\n"[..],
+            &b"root = 2 / 0 / 1\n"[..],
+            &b"root = 1 / 2 / 0\n"[..],
+            &b"root = [ 0 / 1 / 2 ]\n"[..],
+        ] {
+            let nested = schema.starts_with(b"root = [");
+            for (value, valid) in [
+                (&[0x00][..], true),
+                (&[0x01][..], true),
+                (&[0x02][..], true),
+                (&[0x03][..], false),
+                (&[0x20][..], false),
+                (&[0x61, b'0'][..], false),
+            ] {
+                let mut cbor = Vec::new();
+                if nested {
+                    cbor.push(0x81);
+                }
+                cbor.extend_from_slice(value);
+                let issues = validate_schema_bytes("literal-choice.cddl", schema, &cbor);
+                assert_eq!(issues.is_empty(), valid, "{schema:?} {cbor:?}: {issues:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_named_bits_positions() {
+        let schema = b"flags = uint .bits bits\nbits = &( a: 0, b: 1 )\n";
+        for value in 0..=3 {
+            let (issues, _) = validate_schema_bytes_with_dump("bits.cddl", schema, &[value]);
+            assert!(issues.is_empty(), "valid flags {value}: {issues:#?}");
+        }
+        for value in [4, 5, 8] {
+            let (issues, _) = validate_schema_bytes_with_dump("bits.cddl", schema, &[value]);
+            assert!(!issues.is_empty(), "undeclared bit in {value} accepted");
+        }
+        let nested = b"root = [ flags ]\nflags = uint .bits bits\nbits = &( a: 0, b: 1 )\n";
+        for (value, valid) in [(3, true), (4, false), (5, false)] {
+            let (issues, _) =
+                validate_schema_bytes_with_dump("nested-bits.cddl", nested, &[0x81, value]);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "nested flags {value}: {issues:#?}"
+            );
+        }
+        for schema in [
+            &b"flags = uint .bits bits\nbits = &( a: 0 / 1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: 0..1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: uint .eq 1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: 0 ) / &( b: 1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = [ &( a: 0 ) ]\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: 0 ) .eq 0\n"[..],
+        ] {
+            for value in [0, 1, 2, 3, 4] {
+                let (issues, _) =
+                    validate_schema_bytes_with_dump("complex-bits.cddl", schema, &[value]);
+                assert!(
+                    !issues.is_empty(),
+                    "unsupported entry accepted flags {value}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub(crate) enum ControlOp {
     /// `.x-hash` — unofficial annotation: the byte string holds the
     /// hash of the controller.  Narrows the carrier `bstr`.
     XHash,
+    /// `.x-sign` — opaque signature annotation narrowing its carrier.
+    XSign,
     /// `.x-compressed` — unofficial annotation: the byte string holds a
     /// compressed form of the controller, using an unspecified
     /// algorithm.  Narrows the carrier `bstr`.  This is the generic
@@ -150,6 +152,7 @@ impl ControlOp {
             Self::Le => ".le",
             Self::XEnc => ".x-enc",
             Self::XHash => ".x-hash",
+            Self::XSign => ".x-sign",
             Self::XCompressed => ".x-compressed",
             Self::XBrotli => ".x-brotli",
             Self::XZstd => ".x-zstd",
@@ -192,6 +195,7 @@ impl ControlOp {
             // plain `Bstr` / `Nil` instead of using the carrier.
             ".x-enc" | ".x-enc.abnf" | ".x-enc.abnfb" => Self::XEnc,
             ".x-hash" | ".x-hash.abnf" | ".x-hash.abnfb" => Self::XHash,
+            ".x-sign" => Self::XSign,
             ".x-compressed" | ".x-compressed.abnf" | ".x-compressed.abnfb" => Self::XCompressed,
             ".x-brotli" | ".x-brotli.abnf" | ".x-brotli.abnfb" => Self::XBrotli,
             ".x-zstd" | ".x-zstd.abnf" | ".x-zstd.abnfb" => Self::XZstd,
@@ -206,7 +210,7 @@ impl ControlOp {
     ///
     /// Operators such as `.cbor`, `.dtrm`, `.cborseq`, `.dtrmseq`, `.and`,
     /// `.within`, `.size`, `.bits`, `.gt`, `.ge`, `.lt`, `.le`, `.x-enc`,
-    /// `.x-hash`, the compression annotation family (`.x-compressed`,
+    /// `.x-hash`, `.x-sign`, the compression annotation family (`.x-compressed`,
     /// `.x-brotli`, `.x-zstd`, `.x-gzip`, `.x-deflate`) are narrower
     /// than the carrier and must be preserved; only operators that are
     /// syntactically important but semantically transparent may
@@ -231,6 +235,7 @@ impl ControlOp {
                 | Self::Le
                 | Self::XEnc
                 | Self::XHash
+                | Self::XSign
                 | Self::XCompressed
                 | Self::XBrotli
                 | Self::XZstd
@@ -246,8 +251,8 @@ impl ControlOp {
     /// covers numeric range refinements (`.gt`/`.ge`/`.lt`/`.le`),
     /// length refinements (`.size`), bit-layout refinements (`.bits`),
     /// CBOR encoding refinements (`.cbor`/`.cborseq` and the stricter
-    /// `.dtrm`/`.dtrmseq`), the unofficial encryption / hash
-    /// annotation wrappers (`.x-enc`/`.x-hash`), and the unofficial
+    /// `.dtrm`/`.dtrmseq`), the unofficial encryption / hash / signature
+    /// annotation wrappers (`.x-enc`/`.x-hash`/`.x-sign`), and the unofficial
     /// compression annotation wrappers (`.x-compressed`, `.x-brotli`,
     /// `.x-zstd`, `.x-gzip`, `.x-deflate`) — all of which always
     /// produce a `bstr` regardless of the controller.
@@ -273,6 +278,7 @@ impl ControlOp {
                 | Self::DtrmSeq
                 | Self::XEnc
                 | Self::XHash
+                | Self::XSign
                 | Self::XCompressed
                 | Self::XBrotli
                 | Self::XZstd
@@ -2486,7 +2492,8 @@ fn collect_control_conflicts(
         },
         // Encryption wrapper compatibility matrix (Step 5.11):
         // * `.x-enc` is within `.x-enc` (already covered by `a == b`).
-        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression algorithm.
+        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression
+        //   algorithm.
         // * `.x-hash` is not within `.x-enc`.
         // * The compression family does not subtype the encryption family and vice versa.
         (ControlOp::XEnc, ControlOp::XHash | _) | (ControlOp::XHash, ControlOp::XEnc)
@@ -2989,12 +2996,13 @@ fn is_control_subtype(
             Err(".prefpseq is broader than .dtrmseq".to_owned())
         },
         // Compression annotation compatibility matrix:
-        // * A named algorithm (`.x-brotli`/`.x-zstd`/`.x-gzip`/`.x-deflate`) is within the generic
-        //   `.x-compressed` (the carrier is compatible and the controller must subtype).
-        // * The generic `.x-compressed` is *not* within a named algorithm: the generic is broader
-        //   than any specific algorithm.
-        // * Two different named algorithms are not mutually within each other: a brotli-compressed
-        //   value is not a zstd-compressed value.
+        // * A named algorithm (`.x-brotli`/`.x-zstd`/`.x-gzip`/`.x-deflate`) is within
+        //   the generic `.x-compressed` (the carrier is compatible and the controller
+        //   must subtype).
+        // * The generic `.x-compressed` is *not* within a named algorithm: the generic is
+        //   broader than any specific algorithm.
+        // * Two different named algorithms are not mutually within each other: a
+        //   brotli-compressed value is not a zstd-compressed value.
         (named, ControlOp::XCompressed) if named.is_compression_named() => {
             is_subtype_impl(lctrl, rctrl, defs, visited).map_err(|e| format!("controller: {e}"))
         },
@@ -3009,8 +3017,10 @@ fn is_control_subtype(
             ))
         },
         // Encryption / hash wrapper compatibility matrix (Step 5.11):
-        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression algorithm.
-        // * `.x-hash` is not within `.x-enc`, `.x-compressed`, or any named compression algorithm.
+        // * `.x-enc` is not within `.x-hash`, `.x-compressed`, or any named compression
+        //   algorithm.
+        // * `.x-hash` is not within `.x-enc`, `.x-compressed`, or any named compression
+        //   algorithm.
         (lop, rop)
             if lop.is_encryption()
                 || rop.is_encryption()

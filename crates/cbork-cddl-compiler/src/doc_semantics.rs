@@ -417,16 +417,10 @@ fn starts_with_heading_level(
     false
 }
 
-/// Returns `true` when `text` mentions the generic parameter `name`
-/// as a whole word (delimited by non-word characters or string
-/// boundaries).
-///
-/// The match is intentionally word-based rather than a plain substring
-/// search so that a single-letter parameter name like `a` is not
-/// accidentally satisfied by every mention of "a" inside ordinary
-/// English words ("a", "any", "pair", etc.). The user's prose
-/// still drives the description; the match is just strict enough to
-/// reject incidental occurrences.
+/// Returns `true` when `text` mentions `name` as a complete CDDL
+/// identifier rather than as part of another identifier. Leading or
+/// trailing periods and hyphens can be prose punctuation, but those
+/// characters inside an identifier are significant.
 fn doc_mentions_parameter(
     text: &str,
     name: &str,
@@ -435,16 +429,14 @@ fn doc_mentions_parameter(
         return true;
     }
     text.lines().any(|line| {
-        line.split(|c: char| !is_word_char(c))
-            .any(|word| word == name)
+        line.split(|c: char| !is_word_char(c) && c != '-' && c != '.')
+            .any(|word| word.trim_matches(['-', '.']) == name)
     })
 }
 
-/// Returns `true` for ASCII letters, digits, and underscore. These are
-/// the characters that form identifiers in CDDL and Markdown code
-/// spans.
+/// Returns `true` for the characters allowed at the ends of CDDL names.
 fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '$')
 }
 
 /// Returns `true` when any doc block in `scan` binds to the given

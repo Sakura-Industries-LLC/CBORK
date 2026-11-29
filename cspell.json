@@ -20,7 +20,8 @@
         "filetypes"
     ],
     "useGitignore": true,
-        "ignorePaths": [
+    "ignorePaths": [
+        "scripts/fixtures/cli-e2e/*.cbor",
         ".config/dictionaries/**",
         "*.svg",
         ".git/**",

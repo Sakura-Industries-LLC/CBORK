@@ -1,0 +1,3 @@
+;# import "lib.cddl" as lib
+root = lib.wrapper<local>
+local = uint

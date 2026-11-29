@@ -437,6 +437,9 @@ fn walk_item(
             }
         },
         6 => {
+            if check_encoding {
+                check_shortest_length_from_bytes(bytes, pos, info)?;
+            }
             let _tag = d.tag()?;
             let raw_tag_val = tag_value(bytes, pos);
 

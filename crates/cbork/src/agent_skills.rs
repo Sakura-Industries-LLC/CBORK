@@ -783,10 +783,7 @@ mod tests {
     /// so any divergence from the bundled copy is caught early.
     #[test]
     fn canonical_skills_match_embedded_manifest() {
-        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let workspace_root = PathBuf::from("../..");
 
         let canonical = workspace_root.join(".agents/skills/cddl");
 

@@ -549,6 +549,30 @@ fn body_for_call_site(
 /// Convert a generic body to a `type1` node for a type-expression call site.
 fn body_as_type1(body: &WrappedNode) -> Option<WrappedNode> {
     if let Some(type_node) = direct_nested_rule(body, "type") {
+        if let WrappedNode::Syntax { children, text, .. } = &type_node
+            && children
+                .iter()
+                .filter(
+                    |child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "type1"),
+                )
+                .count()
+                > 1
+        {
+            // Preserve the entire choice at a single operand call site.
+            let mut wrapper = parse_type1_argument(&format!("({text})"))?;
+            if let WrappedNode::Syntax { children, .. } = &mut wrapper
+                && let Some(WrappedNode::Syntax { children, .. }) = children.iter_mut().find(
+                    |child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "type2"),
+                )
+                && let Some(inner) = children.iter_mut().find(
+                    |child| matches!(child, WrappedNode::Syntax { rule, .. } if rule == "type"),
+                )
+            {
+                *inner = type_node;
+                return Some(wrapper);
+            }
+            return None;
+        }
         return direct_nested_rule(&type_node, "type1");
     }
     if let Some(group_entry) = body_as_grpent(body) {

@@ -193,7 +193,9 @@ fn resolve_node_single<S: BuildHasher>(
 
             // Handle alias wrapping
             if let Some(alias) = directive_alias(directive) {
-                let local_rule_names = collect_rule_names(&resolved);
+                // Directive children retain their own names, so only rules
+                // belonging to this module should have references prefixed.
+                let local_rule_names = resolved.iter().filter_map(top_level_rule_name).collect();
                 wrap_with_alias(&mut resolved, alias, &local_rule_names);
             }
 
