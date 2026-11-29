@@ -8602,6 +8602,30 @@ ml-dsa-65 = -49
     }
 
     #[test]
+    fn generic_array_alternatives() {
+        let schema = b"root = choice<uint>\nchoice<T> = [T] / [T, T] / [T, T, T] / #6.42([T, T])\n";
+        for (bytes, valid) in [
+            (&[0x81, 0x01][..], true),
+            (&[0x82, 0x01, 0x02][..], true),
+            (&[0x83, 0x01, 0x02, 0x03][..], true),
+            (&[0xD8, 0x2A, 0x82, 0x01, 0x02][..], true),
+            (&[0x80][..], false),
+            (&[0x84, 0x01, 0x02, 0x03, 0x04][..], false),
+            (&[0x82, 0x01, 0xF5][..], false),
+            (&[0xD8, 0x2B, 0x82, 0x01, 0x02][..], false),
+            (&[0xD8, 0x2A, 0x81, 0x01][..], false),
+            (&[0xD8, 0x2A, 0x82, 0x01, 0xF5][..], false),
+        ] {
+            let issues = validate_schema_bytes("generic_array_alternatives.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_repeated_deterministic_scalar_choices() {
         let schema = b"root = [ + name ]\nname = any .dtrm (bstr / tstr)\n";
         for (bytes, valid) in [
