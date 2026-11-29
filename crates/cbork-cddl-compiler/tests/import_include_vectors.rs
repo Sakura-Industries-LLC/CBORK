@@ -1222,10 +1222,7 @@ fn bug_011_non_library_import_emits_w007_vector() {
     let binary = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("cbork")))
-        .or_else(|| {
-            let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            Some(manifest_dir.join("../../target/release/cbork"))
-        });
+        .or_else(|| Some(PathBuf::from("../../target/release/cbork")));
     if let Some(bin) = binary.filter(|p| p.exists()) {
         let output = std::process::Command::new(&bin)
             .arg("lint")

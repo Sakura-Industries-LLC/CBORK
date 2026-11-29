@@ -39,8 +39,8 @@ command("python3", "scripts/sync-mise.py", mode, untraced = True)
 
 Both launchers require Kizz 0.0.2 or later and run without tracing or caching.
 They run directly when `SAKURA_DEV_WORKSPACE=1`.
-Otherwise, Podman runs the command in `sakura-dev-tools:latest` with the repository mounted at `/repo`.
-The repository bind mount exposes the host's Git-ignored `.cache/kizz/container` as `/repo/.cache/kizz/container`.
+Otherwise, Podman runs the command in `sakura-dev-tools:latest` with the worktree mounted at `/repo`.
+The repository bind mount exposes the Git-ignored `.cache/kizz/container` to the container.
 Container builds use that directory and a stable hostname so later runs can reuse the cache.
 Direct builds use the `fix-ci` subdirectory of the caller's Kizz cache to give the nested build its own lock.
 Set `CONTAINER_RUNTIME` or `DEVTOOLS_IMAGE` to override those defaults.
@@ -82,7 +82,8 @@ load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
 
 options = ["--workspace", "--all-targets", "--locked", "--target-dir", TARGET_DIR]
 if "fix" in task.selected:
-    cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", options)
+    # A bind-mounted Git worktree can point to metadata outside the container.
+    cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", options)
     cargo("+nightly", "fmt", "--all")
 cargo("clippy", options, "--", "-D", "warnings")
 ```
@@ -132,4 +133,30 @@ if "ci" in task.selected:
     check_cli()
 else:
     build_native()
+```
+
+## Trigger a GitHub release
+
+Run `kizz run release` from the committed checkout you want to publish.
+The task reads the `cbork` crate version, creates `v<version>`, and pushes only that tag to `origin`.
+The tag triggers the [GitHub release workflow](.github/workflows/release.yml).
+If the push fails, rerun the task from the same commit.
+The task refuses to move a tag that already points to another commit.
+
+```starlark name=release cache=never
+load("scripts/kizz/release.star", "publish_tag")
+
+publish_tag()
+```
+
+## Remove a failed release tag
+
+Run `kizz run unrelease` before changing the crate version to remove its release tag from `origin` and the local checkout.
+The task refuses to delete mismatched local and remote tags.
+It does not delete a published GitHub release or its artifacts.
+
+```starlark name=unrelease cache=never
+load("scripts/kizz/release.star", "remove_tag")
+
+remove_tag()
 ```

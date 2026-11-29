@@ -1340,8 +1340,7 @@ mod tests {
 
     #[test]
     fn lint_accepts_rfc9741_legacy_ip_address_vector() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../cddl/vectors/rfc/rfc9741_legacy-ip-address.cddl");
+        let path = PathBuf::from("../../cddl/vectors/rfc/rfc9741_legacy-ip-address.cddl");
 
         let compiled = check_file(&path).expect("RFC 9741 vector should compile");
 
@@ -3859,11 +3858,7 @@ rule = 1
     #[test]
     #[ignore = "requires the ephemeral test/ directory (dntls-core fixtures); not stable repo data and would embed proprietary dntls types"]
     fn cli_validate_dntls_mlkem768_x25519_public_key_succeeds() {
-        let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap()
-            .to_path_buf();
+        let workspace = PathBuf::from("../..");
         let schema = workspace.join("test/dntls-core/doc/dntls-cose-defs.cddl");
         let vector = workspace.join("test/dntls-core/vectors/mlkem768_public.cbor");
         let (code, output) = run_cbork(&[
