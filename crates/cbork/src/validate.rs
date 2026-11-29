@@ -8581,6 +8581,28 @@ headers = ( protected: bstr .size 0, unprotected: {} )
     }
 
     #[test]
+    fn transitive_named_import_dependencies_regression() {
+        let dir = write_temp_dir_tree(&["transitive_named_import_dependencies"]);
+        write_cddl(&dir, "leaf.cddl", b"leaf = uint\n");
+        write_cddl(
+            &dir,
+            "middle.cddl",
+            b"middle = [leaf]\n;# import leaf from \"./leaf.cddl\"\n",
+        );
+        let outer = write_cddl(
+            &dir,
+            "outer.cddl",
+            b"root = middle\n;# import middle from \"./middle.cddl\"\n",
+        );
+        let good = write_cbor(&dir, "good.cbor", &[0x81, 0x01]);
+        let bad = write_cbor(&dir, "bad.cbor", &[0x81, 0x61, b'x']);
+        assert!(exec(&outer, Some(&good), false, false, false, None, true));
+        assert!(!exec(&outer, Some(&bad), false, false, false, None, true));
+        write_cddl(&dir, "leaf.cddl", b"leaf = missing\n");
+        assert!(!exec(&outer, Some(&good), false, false, false, None, true));
+    }
+
+    #[test]
     fn type_override_detailed_dump_uses_selected_root() {
         let dir = write_temp_dir_tree(&["detailed"]);
         let schema = write_cddl(&dir, "schema.cddl", b"root = payload\npayload = 2\n");
