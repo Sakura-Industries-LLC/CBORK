@@ -8647,6 +8647,34 @@ ml-dsa-65 = -49
     }
 
     #[test]
+    fn certificate_name_byte_labels() {
+        let schema = b"root = any .dtrm { name: [* label] }\nlabel = any .dtrm (bstr / tstr)\n";
+        for (bytes, valid) in [
+            (&[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x80][..], true),
+            (
+                &[
+                    0xA1, 0x64, b'n', b'a', b'm', b'e', 0x83, 0x40, 0x42, 0xFF, 0x1C, 0x61, b'a',
+                ][..],
+                true,
+            ),
+            (&[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x81, 0x01][..], false),
+            (&[0xB8, 0x01, 0x64, b'n', b'a', b'm', b'e', 0x80][..], false),
+            (&[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x98, 0x00][..], false),
+            (
+                &[0xA1, 0x64, b'n', b'a', b'm', b'e', 0x81, 0x58, 0x01, 0xFF][..],
+                false,
+            ),
+        ] {
+            let issues = validate_schema_bytes("certificate_name.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn deterministic_outer_tag_heads() {
         let schema = b"root = any .dtrm #6.34500(any)\n";
         for (bytes, valid) in [
