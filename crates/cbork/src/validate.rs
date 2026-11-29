@@ -10594,6 +10594,34 @@ headers = ( protected: bstr .size 0, unprotected: {} )
     }
 
     #[test]
+    fn validate_scalar_literal_alternatives_in_any_order() {
+        for schema in [
+            &b"root = 0 / 1 / 2\n"[..],
+            &b"root = 2 / 0 / 1\n"[..],
+            &b"root = 1 / 2 / 0\n"[..],
+            &b"root = [ 0 / 1 / 2 ]\n"[..],
+        ] {
+            let nested = schema.starts_with(b"root = [");
+            for (value, valid) in [
+                (&[0x00][..], true),
+                (&[0x01][..], true),
+                (&[0x02][..], true),
+                (&[0x03][..], false),
+                (&[0x20][..], false),
+                (&[0x61, b'0'][..], false),
+            ] {
+                let mut cbor = Vec::new();
+                if nested {
+                    cbor.push(0x81);
+                }
+                cbor.extend_from_slice(value);
+                let issues = validate_schema_bytes("literal-choice.cddl", schema, &cbor);
+                assert_eq!(issues.is_empty(), valid, "{schema:?} {cbor:?}: {issues:#?}");
+            }
+        }
+    }
+
+    #[test]
     fn validate_named_bits_positions() {
         let schema = b"flags = uint .bits bits\nbits = &( a: 0, b: 1 )\n";
         for value in 0..=3 {
