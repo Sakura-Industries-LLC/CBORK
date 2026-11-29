@@ -1,7 +1,0 @@
-[tools]
-"github:Sakura-Industries-LLC/kizz" = { version = "0.0.2", asset_pattern = "kizz-v0.0.2-x86_64-unknown-linux-gnu.tar.gz", strip_components = 1 }
-node = "24"
-cspell = "10.4.1"
-rumdl = "0.3.4"
-cargo-deny = "0.21.0"
-cargo-nextest = "0.9.114"

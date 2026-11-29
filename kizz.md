@@ -2,10 +2,13 @@
 
 Run these commands from the repository root on x86-64 Linux with Kizz 0.0.1 or later on your path.
 
+GitHub CI installs tools from `mise.toml`.
+In the development container, Kizz checks those pins against `/toolchain/mise.toml` without installing anything.
+
 | Command | Work |
 | --- | --- |
 | `kizz build build` | Build the native release CLI at `target/kizz/release/cbork`. |
-| `kizz build release` | Build the four GitHub release targets listed in the [CLI build tasks](crates/cbork/kizz.md). |
+| `kizz build release` | Build the five GitHub release targets listed in the [CLI build tasks](crates/cbork/kizz.md). |
 | `kizz build ci` | Check formatting, spelling, lints, dependency licenses and bans, tests, and CLI behavior. |
 | `kizz build fix` | Apply available Rust and Markdown fixes. |
 | `kizz build fix+ci` | Apply available fixes and run the remaining CI checks. |
@@ -17,6 +20,20 @@ Use `kizz build ci+release` to run the host checks and compile the release matri
 Install the workspace Rust toolchain, a host C compiler, and `make`.
 For `ci`, install Clippy, cargo-nextest, cargo-deny 0.20.2 or later, rumdl, and cspell.
 Both `ci` and `fix` use nightly rustfmt for the workspace's formatting options.
+
+## Synchronize tool pins
+
+In the development container, `ci` reports every mismatched pin and every tool missing from `/toolchain/mise.toml`.
+The `fix` target updates only versions of tools declared in both files and still fails for unvendored tools.
+Outside the container, or without the image manifest, the task does nothing.
+
+```starlark ci fix name=sync-mise cache=never
+load("scripts/kizz/common.star", "command")
+
+env.inherit("SAKURA_DEV_WORKSPACE")
+mode = "fix" if "fix" in task.selected else "check"
+command("python3", "scripts/sync-mise.py", mode, untraced = True)
+```
 
 ## Fix and check in the development environment
 
