@@ -1885,6 +1885,99 @@ fn validate_ctlop_value(
                 ));
             }
         },
+        ".bits" => {
+            let mask = named_reference(rhs)
+                .and_then(|name| definitions.get(&name))
+                .and_then(|node| {
+                    let WrappedNode::RuleLine { children, .. } = node else {
+                        return None;
+                    };
+                    let WrappedNode::Syntax { rule, children, .. } = find_rhs_node(children)?
+                    else {
+                        return None;
+                    };
+                    if rule != "type" {
+                        return None;
+                    }
+                    let [WrappedNode::Syntax { rule, children, .. }] = children.as_slice() else {
+                        return None;
+                    };
+                    if rule != "type1" {
+                        return None;
+                    }
+                    let [
+                        WrappedNode::Syntax {
+                            rule,
+                            text,
+                            children,
+                            ..
+                        },
+                    ] = children.as_slice()
+                    else {
+                        return None;
+                    };
+                    if rule != "type2"
+                        || !text
+                            .trim_start()
+                            .strip_prefix('&')?
+                            .trim_start()
+                            .starts_with('(')
+                    {
+                        return None;
+                    }
+                    let [group @ WrappedNode::Syntax { rule, .. }] = children.as_slice() else {
+                        return None;
+                    };
+                    (rule == "group").then_some(group)
+                })
+                .and_then(|group| {
+                    let mut mask = 0_u64;
+                    for choice in group_children(group, "grpchoice") {
+                        for entry in extract_grpent_nodes(choice)? {
+                            let body = find_grpent_body(entry)?;
+                            let WrappedNode::Syntax { children, .. } = body else {
+                                return None;
+                            };
+                            let [WrappedNode::Syntax { rule, children, .. }] = children.as_slice()
+                            else {
+                                return None;
+                            };
+                            if rule != "type1" {
+                                return None;
+                            }
+                            let [WrappedNode::Syntax { rule, children, .. }] = children.as_slice()
+                            else {
+                                return None;
+                            };
+                            if rule != "type2" {
+                                return None;
+                            }
+                            let [node @ WrappedNode::Syntax { rule, .. }] = children.as_slice()
+                            else {
+                                return None;
+                            };
+                            if rule != "value" {
+                                return None;
+                            }
+                            let position = parse_integer_from_node(node)?;
+                            let position = u32::try_from(position).ok()?;
+                            mask |= 1_u64.checked_shl(position)?;
+                        }
+                    }
+                    Some(mask)
+                });
+            let valid = mask
+                .zip(value_to_i128(value).and_then(|v| u64::try_from(v).ok()))
+                .is_some_and(|(mask, value)| value & !mask == 0);
+            if !valid {
+                issues.push(ValidationIssue::new(
+                    path.clone(),
+                    "declared bit positions",
+                    format!("{value}"),
+                    Some(".bits constraint failed or controller is unsupported".to_owned()),
+                ));
+            }
+        },
         ".regexp" => {
             let _ = validate_regex_rhs(compiled, rhs, value, path, issues);
         },
@@ -9668,6 +9761,46 @@ headers = ( protected: bstr .size 0, unprotected: {} )
 
         let out = validate_schema_bytes("range_out.cddl", b"root = 0..32\n", &[0x18, 33]);
         assert!(!out.is_empty(), "33 must be rejected by 0..32");
+    }
+
+    #[test]
+    fn validate_named_bits_positions() {
+        let schema = b"flags = uint .bits bits\nbits = &( a: 0, b: 1 )\n";
+        for value in 0..=3 {
+            let (issues, _) = validate_schema_bytes_with_dump("bits.cddl", schema, &[value]);
+            assert!(issues.is_empty(), "valid flags {value}: {issues:#?}");
+        }
+        for value in [4, 5, 8] {
+            let (issues, _) = validate_schema_bytes_with_dump("bits.cddl", schema, &[value]);
+            assert!(!issues.is_empty(), "undeclared bit in {value} accepted");
+        }
+        let nested = b"root = [ flags ]\nflags = uint .bits bits\nbits = &( a: 0, b: 1 )\n";
+        for (value, valid) in [(3, true), (4, false), (5, false)] {
+            let (issues, _) =
+                validate_schema_bytes_with_dump("nested-bits.cddl", nested, &[0x81, value]);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "nested flags {value}: {issues:#?}"
+            );
+        }
+        for schema in [
+            &b"flags = uint .bits bits\nbits = &( a: 0 / 1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: 0..1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: uint .eq 1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: 0 ) / &( b: 1 )\n"[..],
+            &b"flags = uint .bits bits\nbits = [ &( a: 0 ) ]\n"[..],
+            &b"flags = uint .bits bits\nbits = &( a: 0 ) .eq 0\n"[..],
+        ] {
+            for value in [0, 1, 2, 3, 4] {
+                let (issues, _) =
+                    validate_schema_bytes_with_dump("complex-bits.cddl", schema, &[value]);
+                assert!(
+                    !issues.is_empty(),
+                    "unsupported entry accepted flags {value}"
+                );
+            }
+        }
     }
 
     #[test]
