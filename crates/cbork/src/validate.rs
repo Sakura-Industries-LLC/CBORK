@@ -1417,6 +1417,34 @@ fn validate_type2(
         return;
     }
 
+    if trimmed.starts_with('&') {
+        let group = children
+            .iter()
+            .find_map(|child| {
+                match child {
+                    WrappedNode::Syntax { rule, text, .. } if rule == "groupname" => {
+                        definitions
+                            .get(text.trim())
+                            .and_then(|node| rule_rhs_or_self(node))
+                    },
+                    _ => None,
+                }
+            })
+            .and_then(|node| node_children_find(node, "group"));
+        if let Some(group) = group
+            && validate_group_scalar_choice(compiled, definitions, group, value, path)
+        {
+            return;
+        }
+        issues.push(ValidationIssue::new(
+            path.clone(),
+            "a declared group choice",
+            format!("{value}"),
+            Some("none of the group entries matched".to_owned()),
+        ));
+        return;
+    }
+
     if trimmed.starts_with('(') {
         if let Some(inner) = children
             .iter()
@@ -1493,6 +1521,47 @@ fn validate_type2(
         format!("{value}"),
         Some(format!("unsupported type syntax `{trimmed}`")),
     ));
+}
+
+/// Match the entries of a group as scalar alternatives, expanding nested groups.
+fn validate_group_scalar_choice(
+    compiled: &CompiledCDDL,
+    definitions: &HashMap<String, &WrappedNode>,
+    group: &WrappedNode,
+    value: &Value,
+    path: &mut Vec<PathStep>,
+) -> bool {
+    for choice in group_children(group, "grpchoice") {
+        if let Some(entries) = extract_grpent_nodes(choice) {
+            for entry in entries {
+                if let Some(body) = find_grpent_body(entry) {
+                    if matches!(body, WrappedNode::Syntax { rule, .. } if rule == "group") {
+                        if validate_group_scalar_choice(compiled, definitions, body, value, path) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let mut local_issues = Vec::new();
+                    let warning_len = validation_warning_count();
+                    let note_len = schema_note_count();
+                    validate_schema_node(
+                        compiled,
+                        definitions,
+                        body,
+                        value,
+                        path,
+                        &mut local_issues,
+                    );
+                    if local_issues.is_empty() {
+                        return true;
+                    }
+                    truncate_validation_warnings(warning_len);
+                    truncate_current_schema_notes(note_len);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Validate a `group` node.
@@ -9761,6 +9830,30 @@ headers = ( protected: bstr .size 0, unprotected: {} )
 
         let out = validate_schema_bytes("range_out.cddl", b"root = 0..32\n", &[0x18, 33]);
         assert!(!out.is_empty(), "33 must be rejected by 0..32");
+    }
+
+    #[test]
+    fn validate_named_group_scalar_choices() {
+        let schema = b"root = &codes\ncodes = ( a: 0, b: 1 )\n";
+        for (cbor, valid) in [
+            (&[0x00][..], true),
+            (&[0x01][..], true),
+            (&[0x02][..], false),
+            (&[0x81, 0x00][..], false),
+        ] {
+            let issues = validate_schema_bytes("named-group-choice.cddl", schema, cbor);
+            assert_eq!(issues.is_empty(), valid, "{cbor:?}: {issues:#?}");
+        }
+        let nested_schema = b"root = &codes\ncodes = ( (a: 0, b: 1) )\n";
+        for (cbor, valid) in [
+            (&[0x00][..], true),
+            (&[0x01][..], true),
+            (&[0x02][..], false),
+            (&[0x81, 0x00][..], false),
+        ] {
+            let issues = validate_schema_bytes("nested-group-choice.cddl", nested_schema, cbor);
+            assert_eq!(issues.is_empty(), valid, "{cbor:?}: {issues:#?}");
+        }
     }
 
     #[test]
