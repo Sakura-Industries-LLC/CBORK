@@ -2126,6 +2126,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::Cbor,
+                false,
             );
         },
         ".cborseq" => {
@@ -2137,6 +2138,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::CborSeq,
+                false,
             );
         },
         ".prefp" => {
@@ -2148,6 +2150,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::Prefp,
+                is_any_type2(lhs),
             );
         },
         ".prefpseq" => {
@@ -2159,6 +2162,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::PrefpSeq,
+                is_any_type2(lhs),
             );
         },
         ".dtrm" => {
@@ -2170,6 +2174,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::Dtrm,
+                is_any_type2(lhs),
             );
         },
         ".dtrmseq" => {
@@ -2181,6 +2186,7 @@ fn validate_ctlop_value(
                 path,
                 issues,
                 EmbeddedCborOperator::DtrmSeq,
+                is_any_type2(lhs),
             );
         },
         _ => {
@@ -2237,10 +2243,11 @@ fn validate_embedded_cbor_with_hint(
     path: &mut Vec<PathStep>,
     issues: &mut Vec<ValidationIssue>,
     operator: EmbeddedCborOperator,
+    direct: bool,
 ) -> bool {
     let start_len = issues.len();
 
-    if let Some(bytes) = value_to_bytes(value) {
+    if let Some(bytes) = value_to_bytes(value).filter(|_| !direct) {
         // Explicit bstr payload creates a new independent scope —
         // reset the serialization floor so nested controls are not
         // suppressed by an outer `.dtrm` or `.prefp` on the bstr
@@ -8021,6 +8028,27 @@ ml-dsa-65 = -49
         let issues =
             super::validate_document_with_map_limit(&compiled, &definitions, "root", &document, 2);
         assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
+    fn validate_repeated_deterministic_scalar_choices() {
+        let schema = b"root = [ + name ]\nname = any .dtrm (bstr / tstr)\n";
+        for (bytes, valid) in [
+            (&[0x82, 0x61, b'a', 0x41, b'b'][..], true),
+            (&[0x82, 0x41, b'a', 0x61, b'b'][..], true),
+            (&[0x81, 0x60][..], true),
+            (&[0x80][..], false),
+            (&[0x82, 0x61, b'a', 0x01][..], false),
+            (&[0x81, 0x18, 0x01][..], false),
+            (&[0x81, 0x78, 0x01, b'a'][..], false),
+        ] {
+            let issues = validate_schema_bytes("repeated_deterministic.cddl", schema, bytes);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "bytes: {bytes:02x?}, issues: {issues:#?}"
+            );
+        }
     }
 
     #[test]
