@@ -3,7 +3,7 @@ load("common.star", "command")
 def run_dev_kizz(*args):
     settings = env.read(".env") if fs.exists(".env") else {}
     if env.caller("SAKURA_DEV_WORKSPACE", settings.get("SAKURA_DEV_WORKSPACE")) == "1":
-        env.inherit("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS")
+        env.inherit("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS", "SDKROOT")
         command(
             "kizz", args,
             env = {"KIZZ_CACHE_DIR": nested_cache_dir()}, untraced = True,

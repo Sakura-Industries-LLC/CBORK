@@ -52,8 +52,9 @@ build_release("x86_64-pc-windows-msvc", ["xwin", "build"])
 
 ## macOS
 
-No separate macOS SDK is required by default.
-If linking requires an Apple framework not provided by Zig, set `SDKROOT` to the absolute path of a macOS SDK.
+Jemalloc, pulled in by the Markdown linter, includes a Darwin header that Zig does not ship.
+GitHub provisions the pinned macOS SDK before building either target.
+The container build uses the SDK already available at `SDKROOT` inside the container.
 Both builds default to a minimum macOS version of 11.0.
 Set `MACOSX_DEPLOYMENT_TARGET` to override it.
 

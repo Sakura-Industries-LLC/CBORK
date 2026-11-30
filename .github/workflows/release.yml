@@ -79,6 +79,17 @@ jobs:
           add_shims_to_path: false
       - name: Install Rust target
         run: mise exec -- rustup target add "${{ matrix.target }}"
+      - name: Provision macOS SDK
+        if: endsWith(matrix.target, '-apple-darwin')
+        run: |
+          sdk_dir="$(mktemp -d "${RUNNER_TEMP}/cbork-sdk.XXXXXX")"
+          archive="${sdk_dir}/MacOSX14.5.sdk.tar.xz"
+          curl --fail --location --retry 3 --output "${archive}" \
+            https://github.com/joseluisq/macosx-sdks/releases/download/14.5/MacOSX14.5.sdk.tar.xz
+          echo "6e146275d19f027faa2e8354da5e0267513abf013b8f16ad65a231653a2b1c5d  ${archive}" | sha256sum --check
+          tar -xJf "${archive}" -C "${sdk_dir}"
+          test -f "${sdk_dir}/MacOSX14.5.sdk/usr/include/sys/syscall.h"
+          echo "SDKROOT=${sdk_dir}/MacOSX14.5.sdk" >> "${GITHUB_ENV}"
       - name: Cross-build with Kizz
         env:
           TARGET: ${{ matrix.target }}
@@ -87,7 +98,8 @@ jobs:
             x86_64-pc-windows-msvc)
               # Use the Ubuntu runner's LLVM tools under their unversioned names.
               export PATH="/usr/lib/llvm-18/bin:${PATH}"
-              mise exec cargo:cargo-xwin@0.20.2 -- kizz build "${TARGET}"
+              # Use the SDK provisioning implementation with current manifest support.
+              mise exec cargo:cargo-xwin@0.24.2 -- kizz build "${TARGET}"
               ;;
             *)
               mise exec zig@0.15.2 cargo:cargo-zigbuild@0.20.1 -- kizz build "${TARGET}"
