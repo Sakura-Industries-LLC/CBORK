@@ -28,12 +28,12 @@ In the development container, `ci` reports every mismatched pin and every tool m
 The `fix` target updates only versions of tools declared in both files and still fails for unvendored tools.
 Outside the container, or without the image manifest, the task does nothing.
 
-```starlark ci fix name=sync-mise cache=never
+```starlark ci fix name=sync-mise
 load("scripts/kizz/common.star", "command")
 
 env.inherit("SAKURA_DEV_WORKSPACE")
 mode = "fix" if "fix" in task.selected else "check"
-command("python3", "scripts/sync-mise.py", mode, untraced = True)
+command("python3", "scripts/sync-mise.py", mode)
 ```
 
 ## Fix and check in the development environment
@@ -109,6 +109,26 @@ mode = ["--fix"] if "fix" in task.selected else []
 command("rumdl", "check", "--no-cache", mode, ".")
 ```
 
+## Project dictionary
+
+The `fix` target sorts the project dictionary and removes exact duplicate entries.
+
+```starlark fix name=project-dictionary
+load("scripts/kizz/common.star", "command")
+
+command("python3", "-c", """
+# cspell:ignore pathlib splitlines
+from pathlib import Path
+
+dictionary = Path(".config/dictionaries/project.dic")
+original = dictionary.read_text(encoding="utf-8")
+words = sorted(set(original.splitlines()))
+updated = "".join(word + "\\n" for word in words)
+if updated != original:
+    dictionary.write_text(updated, encoding="utf-8")
+""")
+```
+
 ## Spelling
 
 ```starlark ci name=spelling
@@ -128,12 +148,15 @@ cargo("deny", "--locked", "check", "licenses", "bans", ignore = ["/etc/hosts"])
 
 ## Rust tests
 
-Nextest uses a separate target directory so its test build cannot replace the CLI executable used by the smoke checks.
-
 ```starlark ci name=rust-tests
 load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
 
-cargo("nextest", "run", "--workspace", "--release", "--locked", "--target-dir", TARGET_DIR + "/tests")
+# Cargo switches this executable between the workspace test build and the native CLI build.
+# Nextest builds its own executable before running tests, so the previous executable is irrelevant.
+cargo(
+    "nextest", "run", "--workspace", "--release", "--locked", "--target-dir", TARGET_DIR,
+    ignore = ["/etc/hosts", "/tmp", "/tmp/**", "./" + TARGET_DIR + "/release/cbork"],
+)
 ```
 
 ## Native CLI
