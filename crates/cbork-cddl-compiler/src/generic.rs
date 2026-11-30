@@ -8,12 +8,15 @@
 //! definitions are first made available, then generic instantiations are
 //! expanded before literal and control-operator folding.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use cbork_cddl_parser::parse_cddl;
 
 use crate::{
-    WrappedNode,
+    MetaData, WrappedNode,
     error::{Diagnostic, DiagnosticLevel},
     node::SourceOrigin,
     preprocessor::{inject_directives, process_ast},
@@ -29,14 +32,62 @@ use crate::{
 /// normalization in `finalize::detect_plain_generic_collisions`, so
 /// only retained, equally-strong collisions surface here.
 pub(crate) fn expand_generics(
-    nodes: &mut [WrappedNode],
+    nodes: &mut Vec<WrappedNode>,
     warnings: &mut Vec<Diagnostic>,
 ) {
-    let definitions = collect_generic_definitions(nodes);
+    let (definitions, plain_names) = collect_generic_definitions(nodes);
+    let mut groups = GroupInstances {
+        used: plain_names,
+        ..GroupInstances::default()
+    };
 
-    for node in nodes {
+    for node in nodes.iter_mut() {
         let mut stack = Vec::new();
-        let _ = expand_node(node, &definitions, warnings, &mut stack);
+        let _ = expand_node(node, &definitions, warnings, &mut stack, &mut groups);
+    }
+
+    nodes.append(&mut groups.rules);
+}
+
+/// Concrete group rules synthesized for generic group instantiations.
+///
+/// A group has no inline spelling in a type position, so an instantiation
+/// used there is replaced with the name of a concrete rule holding the
+/// expanded group.  The group then behaves exactly like a named group.
+#[derive(Default)]
+struct GroupInstances {
+    /// Synthesized rule name for each `name<args>` instantiation.
+    names: HashMap<String, String>,
+    /// Rule names that are already taken.
+    used: HashSet<String>,
+    /// Synthesized rule lines, appended after expansion.
+    rules: Vec<WrappedNode>,
+}
+
+impl GroupInstances {
+    /// Reserve a rule name that spells the instantiation as a plain identifier.
+    fn reserve_name(
+        &mut self,
+        key: &str,
+    ) -> String {
+        let mut base = String::new();
+        for ch in key.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '@' | '_' | '-' | '.') {
+                base.push(ch);
+            } else if !base.ends_with('$') {
+                base.push('$');
+            }
+        }
+        let base = base.trim_end_matches(['$', '-', '.']);
+
+        let mut name = base.to_owned();
+        let mut suffix = 1_usize;
+        while !self.used.insert(name.clone()) {
+            suffix = suffix.saturating_add(1);
+            name = format!("{base}${suffix}");
+        }
+        self.names.insert(key.to_owned(), name.clone());
+        name
     }
 }
 
@@ -48,6 +99,8 @@ struct GenericDefinition {
     params: Vec<String>,
     /// Definition body to clone for each instantiation.
     body: WrappedNode,
+    /// Whether the definition may be pruned when it is unreferenced.
+    prunable: bool,
     /// Source origin of the generic rule definition.
     origin: SourceOrigin,
     /// Source span of the generic rule definition.
@@ -61,11 +114,13 @@ struct GenericDefinition {
 /// the pruned + strength-normalized tree, so an unreferenced weak
 /// imported generic helper does not spuriously collide with a strong
 /// local plain rule.
-fn collect_generic_definitions(nodes: &[WrappedNode]) -> HashMap<String, GenericDefinition> {
+fn collect_generic_definitions(
+    nodes: &[WrappedNode]
+) -> (HashMap<String, GenericDefinition>, HashSet<String>) {
     let mut definitions = HashMap::new();
     let mut plain_rules = HashMap::new();
     collect_generic_definitions_in_nodes(nodes, &mut definitions, &mut plain_rules);
-    definitions
+    (definitions, plain_rules.into_keys().collect())
 }
 
 /// Recursive implementation of generic definition collection.
@@ -85,9 +140,13 @@ fn collect_generic_definitions_in_nodes(
                 children,
                 origin,
                 span,
+                metadata,
                 ..
             } => {
-                if let Some(definition) = rule_definition_from_ruleline(children, origin, span) {
+                let prunable = metadata.contains(&MetaData::Prunable);
+                if let Some(definition) =
+                    rule_definition_from_ruleline(children, origin, span, prunable)
+                {
                     match definition {
                         RuleDefinition::Plain(site) => {
                             plain_rules.entry(site.name.clone()).or_insert(site);
@@ -133,6 +192,7 @@ fn rule_definition_from_ruleline(
     children: &[WrappedNode],
     rule_origin: &SourceOrigin,
     rule_span: &std::ops::Range<usize>,
+    prunable: bool,
 ) -> Option<RuleDefinition> {
     let expr = children.iter().find_map(|child| {
         if let WrappedNode::Syntax { rule, children, .. } = child
@@ -194,6 +254,7 @@ fn rule_definition_from_ruleline(
         Box::new(GenericDefinition {
             params,
             body: body?,
+            prunable,
             origin,
             span,
         }),
@@ -206,9 +267,10 @@ fn expand_node(
     definitions: &HashMap<String, GenericDefinition>,
     warnings: &mut Vec<Diagnostic>,
     stack: &mut Vec<String>,
+    groups: &mut GroupInstances,
 ) -> bool {
     if is_generic_ruleline(node) {
-        return expand_nested_rule_children(node, definitions, warnings, stack);
+        return expand_nested_rule_children(node, definitions, warnings, stack, groups);
     }
 
     if let Some(instantiation) = bare_type1_instantiation(node)
@@ -221,6 +283,7 @@ fn expand_node(
             warnings,
             node,
             stack,
+            groups,
         ) {
             *node = expanded;
         }
@@ -237,6 +300,7 @@ fn expand_node(
             warnings,
             node,
             stack,
+            groups,
         ) {
             *node = expanded;
         }
@@ -263,7 +327,7 @@ fn expand_node(
             for child in children {
                 let child_span = node_span(child);
                 let child_text = node_text(child).to_owned();
-                if expand_node(child, definitions, warnings, stack) {
+                if expand_node(child, definitions, warnings, stack, groups) {
                     child_replacements.push((child_span, child_text, node_text(child).to_owned()));
                 }
             }
@@ -282,7 +346,7 @@ fn expand_node(
         WrappedNode::Directive { children, .. } => {
             let mut changed = false;
             for child in children {
-                changed |= expand_node(child, definitions, warnings, stack);
+                changed |= expand_node(child, definitions, warnings, stack, groups);
             }
             changed
         },
@@ -301,6 +365,7 @@ fn expand_nested_rule_children(
     definitions: &HashMap<String, GenericDefinition>,
     warnings: &mut Vec<Diagnostic>,
     stack: &mut Vec<String>,
+    groups: &mut GroupInstances,
 ) -> bool {
     let WrappedNode::RuleLine {
         text,
@@ -319,7 +384,7 @@ fn expand_nested_rule_children(
     for child in children {
         let child_span = node_span(child);
         let child_text = node_text(child).to_owned();
-        if expand_nested_rule_descendants(child, definitions, warnings, stack) {
+        if expand_nested_rule_descendants(child, definitions, warnings, stack, groups) {
             child_replacements.push((child_span, child_text, node_text(child).to_owned()));
         }
     }
@@ -345,13 +410,15 @@ fn expand_nested_rule_descendants(
     definitions: &HashMap<String, GenericDefinition>,
     warnings: &mut Vec<Diagnostic>,
     stack: &mut Vec<String>,
+    groups: &mut GroupInstances,
 ) -> bool {
     match node {
-        WrappedNode::RuleLine { .. } => expand_node(node, definitions, warnings, stack),
+        WrappedNode::RuleLine { .. } => expand_node(node, definitions, warnings, stack, groups),
         WrappedNode::Directive { children, .. } => {
             let mut changed = false;
             for child in children {
-                changed |= expand_nested_rule_descendants(child, definitions, warnings, stack);
+                changed |=
+                    expand_nested_rule_descendants(child, definitions, warnings, stack, groups);
             }
             changed
         },
@@ -368,7 +435,7 @@ fn expand_nested_rule_descendants(
             for child in children {
                 let child_span = node_span(child);
                 let child_text = node_text(child).to_owned();
-                if expand_nested_rule_descendants(child, definitions, warnings, stack) {
+                if expand_nested_rule_descendants(child, definitions, warnings, stack, groups) {
                     child_replacements.push((child_span, child_text, node_text(child).to_owned()));
                 }
             }
@@ -423,6 +490,7 @@ fn expand_instantiation(
     warnings: &mut Vec<Diagnostic>,
     node: &WrappedNode,
     stack: &mut Vec<String>,
+    groups: &mut GroupInstances,
 ) -> Option<WrappedNode> {
     if stack.contains(&instantiation.name) {
         push_generic_error(
@@ -447,9 +515,55 @@ fn expand_instantiation(
         return None;
     }
 
+    let key = format!(
+        "{}<{}>",
+        instantiation.name,
+        instantiation
+            .args
+            .iter()
+            .map(|arg| node_text(arg).trim())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
     let mut replacements = HashMap::new();
     for (param, arg) in definition.params.iter().zip(instantiation.args) {
         replacements.insert(param.clone(), argument_as_type2(arg));
+    }
+
+    if let Some(group_entry) = group_body_at_type_site(node, &definition.body) {
+        let name = if let Some(name) = groups.names.get(&key) {
+            name.clone()
+        } else {
+            let name = groups.reserve_name(&key);
+            let source = format!("{name} = {}", node_text(&group_entry).trim());
+            let mut rule = parse_group_rule(&source)?;
+            substitute_params(&mut rule, &replacements);
+            tag_tree_prunable(&mut rule, definition.prunable);
+            reorigin_node(&mut rule, node.origin().clone(), node_span(node));
+
+            stack.push(instantiation.name);
+            expand_node(&mut rule, definitions, warnings, stack, groups);
+            stack.pop();
+
+            groups.rules.push(rule);
+            name
+        };
+
+        // `&name<args>` takes the group's members as a choice; keep the `&`.
+        let enumeration = node_text(node).trim_start().starts_with('&');
+        let reference = parse_type1_argument(&if enumeration {
+            format!("&{name}")
+        } else {
+            name
+        })?;
+        let mut reference = if is_syntax_rule(node, "type2") {
+            argument_as_type2(reference)
+        } else {
+            reference
+        };
+        reorigin_node(&mut reference, node.origin().clone(), node_span(node));
+        return Some(reference);
     }
 
     let mut expanded = body_for_call_site(node, &definition.body);
@@ -457,10 +571,73 @@ fn expand_instantiation(
     reorigin_node(&mut expanded, node.origin().clone(), node_span(node));
 
     stack.push(instantiation.name);
-    expand_node(&mut expanded, definitions, warnings, stack);
+    expand_node(&mut expanded, definitions, warnings, stack, groups);
     stack.pop();
 
     Some(expanded)
+}
+
+/// Return whether `node` is a syntax node for `expected`.
+fn is_syntax_rule(
+    node: &WrappedNode,
+    expected: &str,
+) -> bool {
+    matches!(node, WrappedNode::Syntax { rule, .. } if rule == expected)
+}
+
+/// Return the group body of a generic instantiated in a type position.
+fn group_body_at_type_site(
+    call_site: &WrappedNode,
+    body: &WrappedNode,
+) -> Option<WrappedNode> {
+    if !is_syntax_rule(call_site, "type1") && !is_syntax_rule(call_site, "type2") {
+        return None;
+    }
+    if direct_nested_rule(body, "type").is_some() {
+        return None;
+    }
+    body_as_grpent(body)
+}
+
+/// Parse one synthesized group rule line.
+fn parse_group_rule(source: &str) -> Option<WrappedNode> {
+    let source = format!("{source}\n");
+    let pairs = parse_cddl(&source).ok()?;
+    let pairs = process_ast(pairs).ok()?;
+    let nodes = inject_directives(&PathBuf::from("<generic-group>"), &pairs, &source).ok()?;
+
+    nodes
+        .into_iter()
+        .find(|node| matches!(node, WrappedNode::RuleLine { .. }))
+}
+
+/// Mark a synthesized rule as removable when nothing retained refers to it.
+fn tag_tree_prunable(
+    node: &mut WrappedNode,
+    prunable: bool,
+) {
+    if !prunable {
+        return;
+    }
+    match node {
+        WrappedNode::RuleLine {
+            children, metadata, ..
+        }
+        | WrappedNode::Syntax {
+            children, metadata, ..
+        }
+        | WrappedNode::Directive {
+            children, metadata, ..
+        } => {
+            metadata.push(MetaData::Prunable);
+            for child in children {
+                tag_tree_prunable(child, prunable);
+            }
+        },
+        WrappedNode::Comment { metadata, .. }
+        | WrappedNode::ModuleStart { metadata, .. }
+        | WrappedNode::ModuleEnd { metadata, .. } => metadata.push(MetaData::Prunable),
+    }
 }
 
 /// One generic instantiation expression.
@@ -575,9 +752,6 @@ fn body_as_type1(body: &WrappedNode) -> Option<WrappedNode> {
         }
         return direct_nested_rule(&type_node, "type1");
     }
-    if let Some(group_entry) = body_as_grpent(body) {
-        return parse_type1_argument(&format!("{{ {} }}", group_text_for_type(&group_entry)));
-    }
     direct_nested_rule(body, "type1")
 }
 
@@ -597,16 +771,6 @@ fn body_as_grpent(body: &WrappedNode) -> Option<WrappedNode> {
         return Some(body.clone());
     }
     direct_nested_rule(body, "grpent")
-}
-
-/// Return group text suitable for embedding inside `{ ... }`.
-fn group_text_for_type(group_entry: &WrappedNode) -> String {
-    let text = node_text(group_entry).trim();
-    if let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-        inner.trim().to_owned()
-    } else {
-        text.to_owned()
-    }
 }
 
 /// Find a direct or expression-wrapped syntax node with the requested rule.
@@ -1029,7 +1193,12 @@ fn argument_as_type2(arg: WrappedNode) -> WrappedNode {
     }
 
     if has_operator {
-        arg
+        // An operator expression is not a `type2`; parenthesize it so it
+        // stays one operand wherever the parameter was written.
+        let text = format!("({})", node_text(&arg).trim());
+        parse_type1_argument(&text)
+            .and_then(|wrapper| direct_nested_rule(&wrapper, "type2"))
+            .unwrap_or(arg)
     } else {
         type2.unwrap_or(arg)
     }

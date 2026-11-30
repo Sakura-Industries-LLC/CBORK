@@ -45,6 +45,38 @@ for vector, matches in (("uint", True), ("true", False)):
         code, out, err = run("validate", *flags, fixtures / "uint.cddl", fixtures / f"{vector}.cbor")
         assert (code == 0) == (matches != bool(flags)), (code, out, err)
 
+# Generic groups stay groups, and negative literals and controlled arguments stay values.
+for schema, vector, expected in (
+    ("cose-sign-generic-headers", "", True),
+    ("cose-sign-generic-headers", "-map", False),
+    ("cose-sign-generic-headers", "-unprotected", False),
+    ("generic-group-array", "-none", True),
+    ("generic-group-array", "-two", True),
+    ("generic-group-array", "-odd", False),
+    ("generic-group-array", "-map", False),
+    ("generic-group-map", "-name", True),
+    ("generic-group-map", "-note", True),
+    ("generic-group-map", "-uint-name", False),
+    ("generic-group-map", "-missing", False),
+    ("generic-group-choice", "-uint", True),
+    ("generic-group-choice", "-text", True),
+    ("generic-group-choice", "-mixed", False),
+    ("generic-group-nested", "-full", True),
+    ("generic-group-nested", "-short", False),
+    ("generic-group-enum", "-red", True),
+    ("generic-group-enum", "-green", True),
+    ("generic-group-enum", "-other", False),
+    ("generic-group-import", "-match", True),
+    ("generic-group-import", "-uint-only", False),
+    ("generic-arg-control", "-two", True),
+    ("generic-arg-control", "-one", False),
+    ("negative-literal", "-match", True),
+    ("negative-literal", "-wrong-value", False),
+    ("negative-literal", "-positive", False),
+):
+    code, out, err = run("validate", fixtures / f"{schema}.cddl", fixtures / f"{schema}{vector}.cbor")
+    assert (code == 0) == expected, (schema, vector, code, out, err)
+
 code, out, err = run("lint", "cddl/vectors/project/positive/plain_vs_generic_collision_unreferenced_generic.cddl")
 assert code == 0, (code, out, err)
 code, out, err = run("lint", "--strict", "cddl/vectors/project/semantic-errors/import_non_library_warns.cddl")

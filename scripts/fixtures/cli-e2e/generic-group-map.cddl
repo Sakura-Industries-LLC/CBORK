@@ -1,0 +1,3 @@
+; A generic group merges its members into the enclosing map.
+root = { id : uint, entry<tstr> }
+entry<T> = ( name : T, ? note : T )

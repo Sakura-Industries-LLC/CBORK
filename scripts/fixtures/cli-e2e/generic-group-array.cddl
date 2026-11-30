@@ -1,0 +1,3 @@
+; A generic group splices its members into the enclosing array.
+root = [ tag : tstr, * pair<uint> ]
+pair<T> = ( first : T, second : T )

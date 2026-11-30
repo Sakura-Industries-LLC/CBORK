@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "cbork"
-version = "0.0.21"
+version = "0.0.22"
 dependencies = [
  "anyhow",
  "bpaf",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "cbork-cddl-compiler"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "anyhow",
  "base45",

@@ -1,0 +1,3 @@
+; Each instantiation of an imported generic group is its own group.
+;# import "generic-group-lib.cddl" as lib
+root = [ lib.pair<uint>, lib.pair<tstr>, lib.pair<uint> ]
