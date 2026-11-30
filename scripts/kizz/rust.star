@@ -17,6 +17,7 @@ def cargo_ignores(cwd):
         "/**/build/*/*/{fingerprint,run}/**",
         "/**/build/*/*/out/build_script_build",
         "/**/build/*/*/out/build_script_build.exe",
+        "/**/build/cbork/*/out/{cbork,cbork.exe}",
         "/**/build/*/*/out/*.d",
         "/**/build/*/*/out/*.rmeta",  # cspell:ignore rmeta
     ]]
