@@ -64,10 +64,10 @@ def build_macos(target):
         fail("Set SDKROOT to the absolute path of a macOS SDK inside the build environment.")
     env.inherit("SDKROOT")
     env.set("MACOSX_DEPLOYMENT_TARGET", env.caller("MACOSX_DEPLOYMENT_TARGET", "11.0"))
-    # Zig's compiler wrapper selects the target. The jemalloc build script
-    # copies the C compiler flags into CPPFLAGS for its configure probes.
+    # Zig can search its bundled headers even with -isysroot. Add the SDK
+    # headers explicitly; jemalloc also copies these flags into CPPFLAGS.
     build_with_zig(target, {
-        "CFLAGS_" + target.replace("-", "_"): "-isysroot " + sdk,
+        "CFLAGS_" + target.replace("-", "_"): "-isysroot " + sdk + " -isystem " + sdk + "/usr/include",
         # Cargo also builds host dependencies; their pkg-config probes must
         # not pick up cargo-zigbuild's Darwin sysroot.
         "HOST_PKG_CONFIG_SYSROOT_DIR": "/",
