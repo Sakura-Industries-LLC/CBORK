@@ -38,6 +38,9 @@ load("../../scripts/kizz/rust.star", "build_with_zig")
 build_with_zig("aarch64-unknown-linux-musl", {
     "JEMALLOC_SYS_WITH_LG_PAGE": "16",
     "CFLAGS_aarch64_unknown_linux_musl": "-mno-outline-atomics",
+    # Keep Zig for C compilation, but use Rust's ELF linker to preserve
+    # the Cortex-A53 erratum workaround rejected by Zig's linker driver.
+    "RUSTFLAGS": "--cap-lints=warn -Clinker=rust-lld -Clinker-flavor=ld.lld",
 })
 ```
 
