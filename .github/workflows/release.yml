@@ -90,15 +90,19 @@ jobs:
           tar -xJf "${archive}" -C "${sdk_dir}"
           test -f "${sdk_dir}/MacOSX14.5.sdk/usr/include/sys/syscall.h"
           echo "SDKROOT=${sdk_dir}/MacOSX14.5.sdk" >> "${GITHUB_ENV}"
+      - name: Provision LLVM for the Windows cross-build
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
       - name: Cross-build with Kizz
         env:
           TARGET: ${{ matrix.target }}
         run: |
           case "${TARGET}" in
             x86_64-pc-windows-msvc)
-              # Use the Ubuntu runner's LLVM tools under their unversioned names.
-              export PATH="/usr/lib/llvm-18/bin:${PATH}"
-              # Use the SDK provisioning implementation with current manifest support.
+              # The MSVC C++ headers used by mimalloc require Clang 19 or newer.
+              export PATH="/usr/lib/llvm-19/bin:${PATH}"
               mise exec cargo:cargo-xwin@0.24.2 -- kizz build "${TARGET}"
               ;;
             *)
