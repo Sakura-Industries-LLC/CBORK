@@ -9,6 +9,7 @@ In the development container, Kizz checks those pins against `/toolchain/mise.to
 | --- | --- |
 | `kizz build build` | Build the native release CLI at `target/kizz/release/cbork`. |
 | `kizz build release` | Build the five GitHub release targets listed in the [CLI build tasks](crates/cbork/kizz.md). |
+| `kizz run build-test` | Build the five release targets in the development container without running CI checks or packaging. |
 | `kizz build ci` | Check formatting, spelling, lints, dependency licenses and bans, tests, and CLI behavior. |
 | `kizz build fix` | Apply available Rust and Markdown fixes. |
 | `kizz build fix+ci` | Apply available fixes and run the remaining CI checks. |
@@ -50,6 +51,17 @@ The launcher reads these settings from the environment and falls back to the rep
 load("scripts/kizz/container.star", "run_dev_kizz")
 
 run_dev_kizz("build", "fix+ci")
+```
+
+## Try the release cross-builds locally
+
+`kizz run build-test` uses the container’s existing cross-build tools and Rust targets.
+It runs the same release build tasks as GitHub, without installing tools, testing, packaging, or publishing.
+
+```starlark name=build-test cache=never
+load("scripts/kizz/container.star", "run_dev_kizz")
+
+run_dev_kizz("build", "release")
 ```
 
 ## Explain the most recent development build

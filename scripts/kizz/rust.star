@@ -58,10 +58,19 @@ def build_with_zig(target, variables = {}):
     build_release(target, "zigbuild", variables)
 
 def build_macos(target):
-    if env.caller("SDKROOT"):
-        env.inherit("SDKROOT")
+    sdk = env.caller("SDKROOT")
+    if not sdk or not sdk.startswith("/"):
+        fail("Set SDKROOT to the absolute path of a macOS SDK inside the build environment.")
+    env.inherit("SDKROOT")
     env.set("MACOSX_DEPLOYMENT_TARGET", env.caller("MACOSX_DEPLOYMENT_TARGET", "11.0"))
-    build_with_zig(target)
+    # Zig's compiler wrapper selects the target. The jemalloc build script
+    # copies the C compiler flags into CPPFLAGS for its configure probes.
+    build_with_zig(target, {
+        "CFLAGS_" + target.replace("-", "_"): "-isysroot " + sdk,
+        # Cargo also builds host dependencies; their pkg-config probes must
+        # not pick up cargo-zigbuild's Darwin sysroot.
+        "HOST_PKG_CONFIG_SYSROOT_DIR": "/",
+    })
 
 def check_cli():
     build_native()
