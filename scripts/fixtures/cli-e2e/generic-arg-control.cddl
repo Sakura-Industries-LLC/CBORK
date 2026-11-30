@@ -1,0 +1,3 @@
+; A generic argument may carry a control operator.
+root = wrap<bstr .size 2>
+wrap<T> = [ value : T ] .within [ value : bstr ]

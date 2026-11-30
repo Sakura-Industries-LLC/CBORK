@@ -1,0 +1,4 @@
+; A generic group may instantiate another generic group.
+root = [ outer<uint> ]
+outer<T> = ( inner<T>, bool )
+inner<T> = ( T, T )

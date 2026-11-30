@@ -1,0 +1,32 @@
+; RFC 9052 COSE_Sign narrowed through generic header groups.
+root = Sign<Protected-Headers-Only<alg-headers>, empty-payload, Null-Signature>
+
+Sign<headers, sign_payload, sign_signatures> = [
+    headers,
+    payload : sign_payload,
+    signatures : [+ sign_signatures]
+] .within cose.COSE_Sign
+
+Signature<headers, sign_signature> = [
+    headers,
+    signature : bstr .dtrm sign_signature
+] .within cose.COSE_Signature
+
+Null-Signature = Signature<Null-Headers, nil>
+
+Null-Headers = null-headers .within cose.Headers
+null-headers = (
+    protected : bstr .size 0,
+    unprotected : {}
+)
+
+Protected-Headers-Only<headers> = protected-headers-only<headers> .within cose.Headers
+protected-headers-only<headers> = (
+    protected : bytes .dtrm headers,
+    unprotected : {}
+)
+
+alg-headers = { 1 => int }
+empty-payload = bstr .size 0
+
+;# import rfc9052 as cose

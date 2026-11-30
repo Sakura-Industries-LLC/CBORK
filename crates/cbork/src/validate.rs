@@ -4968,9 +4968,9 @@ fn extract_array_group_element_with_split_lower_bound<'a>(
     }) else {
         return Ok(None);
     };
+    // A negative integer is a literal entry, never a repetition bound.
     let Some(lower) = resolve_integer_bound(compiled, lower_body)
-        .map(usize_from_nonnegative)
-        .transpose()?
+        .and_then(|bound| usize_from_nonnegative(bound).ok())
     else {
         return Ok(None);
     };

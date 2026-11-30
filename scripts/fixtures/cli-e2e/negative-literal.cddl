@@ -1,0 +1,2 @@
+; Negative integer literals are values, in maps and in arrays.
+root = { 1 => -7, 4 => [ -1, uint ] }
