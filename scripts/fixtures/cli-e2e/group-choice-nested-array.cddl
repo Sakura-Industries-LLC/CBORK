@@ -1,0 +1,4 @@
+; A nested group choice is still one array item.
+root = [ s : &codes ]
+codes = ( a : 0, tls )
+tls = ( b : 1, c : 2 )

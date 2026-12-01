@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "cbork"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "anyhow",
  "bpaf",

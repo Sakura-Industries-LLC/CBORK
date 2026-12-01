@@ -1,0 +1,4 @@
+; `&` on a group includes the values of a group nested inside it by name.
+root = &codes
+codes = ( a : 0, tls )
+tls = ( b : 1, c : 2 )

@@ -1,0 +1,3 @@
+; RFC 8610 section 2.2.2.2: an inline `&` group extends a named group.
+root = &( basecolors, orange : 8, pink : 9 )
+basecolors = ( red : 4, green : 5 )
