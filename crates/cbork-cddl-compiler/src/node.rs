@@ -69,6 +69,10 @@ pub enum MetaData {
     /// either explicitly via `;@ CBORK: Export` or because the file
     /// is a library and the rule is the only top-level entry point.
     Exported,
+    /// The rule was synthesized by the compiler, such as the concrete
+    /// group behind a generic group instantiation.  It has no source
+    /// text of its own, so source-level checks must not report on it.
+    Generated,
 }
 
 // ---------------------------------------------------------------------------

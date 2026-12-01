@@ -1,0 +1,14 @@
+;! # Generic Group Import
+;!
+;! A documented schema that imports a rule built from a generic group.
+
+;! ## Definitions
+;!
+;! The rules of this file.
+
+;! ### `root`
+;!
+;! The imported pair.
+root = pair-of-uint
+
+;# import pair-of-uint from "doc-generic-group-lib.cddl"

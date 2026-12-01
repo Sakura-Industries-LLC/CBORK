@@ -27,7 +27,7 @@ use std::{
 use crate::{
     Diagnostic, DiagnosticLevel, SourceOrigin,
     doc_block::{DocBlock, DocScan},
-    node::WrappedNode,
+    node::{MetaData, WrappedNode},
     symbols::rule_name,
 };
 
@@ -499,11 +499,18 @@ fn collect_top_level_definitions(user_nodes: &[WrappedNode]) -> Vec<TopLevelDefi
     let mut seen_names = HashSet::new();
     for node in user_nodes {
         let WrappedNode::RuleLine {
-            children, origin, ..
+            children,
+            origin,
+            metadata,
+            ..
         } = node
         else {
             continue;
         };
+        // Compiler-generated rules have no source line to document.
+        if metadata.contains(&MetaData::Generated) {
+            continue;
+        }
         let Some(name) = rule_name(node) else {
             continue;
         };
