@@ -77,6 +77,11 @@ for schema, vector, expected in (
     code, out, err = run("validate", fixtures / f"{schema}.cddl", fixtures / f"{schema}{vector}.cbor")
     assert (code == 0) == expected, (schema, vector, code, out, err)
 
+# Compiler-generated group rules have no source to document.
+for schema in ("doc-generic-group-lib", "doc-generic-group-import"):
+    code, out, err = run("lint", "--doc", "--doc-internal=yes", fixtures / f"{schema}.cddl", "--no-banner")
+    assert code == 0 and "E034" not in out + err, (schema, code, out, err)
+
 code, out, err = run("lint", "cddl/vectors/project/positive/plain_vs_generic_collision_unreferenced_generic.cddl")
 assert code == 0, (code, out, err)
 code, out, err = run("lint", "--strict", "cddl/vectors/project/semantic-errors/import_non_library_warns.cddl")

@@ -1,0 +1,23 @@
+;! # Generic Group Library
+;!
+;! A documented library whose exported rule uses a generic group.
+;@ CBORK: Library
+
+;! ## Definitions
+;!
+;! The rules of this file.
+
+;@ CBORK: Export
+;! ### `pair-of-uint`
+;!
+;! An array holding one pair of unsigned integers.
+pair-of-uint = [ pair<uint> ]
+
+;! ### `pair<T>`
+;!
+;! Two values of the same type.
+;!
+;! Parameters:
+;!
+;! * `T`: the type of both values.
+pair<T> = ( first : T, second : T )

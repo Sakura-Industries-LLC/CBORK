@@ -540,6 +540,9 @@ fn expand_instantiation(
             let mut rule = parse_group_rule(&source)?;
             substitute_params(&mut rule, &replacements);
             tag_tree_prunable(&mut rule, definition.prunable);
+            if let WrappedNode::RuleLine { metadata, .. } = &mut rule {
+                metadata.push(MetaData::Generated);
+            }
             reorigin_node(&mut rule, node.origin().clone(), node_span(node));
 
             stack.push(instantiation.name);

@@ -1090,6 +1090,7 @@ fn format_metadata(meta: &[MetaData]) -> String {
                 MetaData::ConflictingDefinition => "ConflictingDefinition",
                 MetaData::RangeTypeMismatch => "RangeTypeMismatch",
                 MetaData::Exported => "Exported",
+                MetaData::Generated => "Generated",
                 MetaData::CtlopTypeMismatch => "CtlopTypeMismatch",
             }
         })
