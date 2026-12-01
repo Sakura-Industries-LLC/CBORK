@@ -5311,6 +5311,9 @@ fn validate_array_group_splice(
                 })
         },
         "type2" if text.trim_start().starts_with('{') => Ok(None),
+        // `&group` is a choice of the group's member values: one item,
+        // never a splice of the group itself.
+        "type2" if text.trim_start().starts_with('&') => Ok(None),
         "type2" => {
             children
                 .iter()
