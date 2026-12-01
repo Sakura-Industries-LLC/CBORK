@@ -1,0 +1,5 @@
+;@ CBORK: Library
+;@ CBORK: Export
+outer = ( 1 => inner )
+
+;# import "./import-chain-inner.cddl"

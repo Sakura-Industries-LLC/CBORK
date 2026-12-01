@@ -1,0 +1,7 @@
+;@ CBORK: Library
+;@ CBORK: Export
+outer = ( 1 => inner )
+
+$$sock //= ( 9 => int )
+
+;# import "./import-chain-inner.cddl"

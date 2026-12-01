@@ -100,6 +100,12 @@ for schema in ("doc-generic-group-lib", "doc-generic-group-import"):
     code, out, err = run("lint", "--doc", "--doc-internal=yes", fixtures / f"{schema}.cddl", "--no-banner")
     assert code == 0 and "E034" not in out + err, (schema, code, out, err)
 
+# A library's own imports survive when the library also fills a socket.
+for schema in ("import-chain", "import-chain-socket", "import-chain-plug", "import-chain-used-socket"):
+    for vector, expected in (("match", True), ("scalar", False)):
+        code, out, err = run("validate", fixtures / f"{schema}.cddl", fixtures / f"import-chain-{vector}.cbor")
+        assert (code == 0) == expected, (schema, vector, code, out, err)
+
 code, out, err = run("lint", "cddl/vectors/project/positive/plain_vs_generic_collision_unreferenced_generic.cddl")
 assert code == 0, (code, out, err)
 code, out, err = run("lint", "--strict", "cddl/vectors/project/semantic-errors/import_non_library_warns.cddl")

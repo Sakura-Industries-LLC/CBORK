@@ -1,0 +1,4 @@
+; The same chain, where the imported library fills a socket with an unrelated group.
+root = { outer }
+
+;# import "./import-chain-plug-lib.cddl"

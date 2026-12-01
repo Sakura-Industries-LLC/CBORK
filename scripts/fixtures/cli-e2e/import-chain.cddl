@@ -1,0 +1,4 @@
+; A rule reached through an imported library's own import.
+root = { outer }
+
+;# import "./import-chain-lib.cddl"

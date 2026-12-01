@@ -1777,7 +1777,7 @@ fn prune_nodes_with_keys(
 ) -> Vec<WrappedNode> {
     nodes
         .iter()
-        .filter_map(|node| {
+        .flat_map(|node| {
             prune_node_with_keys(
                 node,
                 reachable,
@@ -1799,7 +1799,7 @@ fn prune_node(
     reachable: &HashSet<String>,
     pruned_names: &mut HashSet<String>,
     inherited_prunable: bool,
-) -> Option<WrappedNode> {
+) -> Vec<WrappedNode> {
     prune_node_with_keys(
         node,
         reachable,
@@ -1817,7 +1817,7 @@ fn prune_node_with_keys(
     pruned_names: &mut HashSet<String>,
     pruned_keys: &mut HashSet<DefinitionKey>,
     inherited_prunable: bool,
-) -> Option<WrappedNode> {
+) -> Vec<WrappedNode> {
     let is_prunable = inherited_prunable || node.metadata().contains(&MetaData::Prunable);
     // The reachability map is keyed by the bare rule name (see
     // [`collect_definition_nodes`]).  Use the bare head for the
@@ -1835,7 +1835,7 @@ fn prune_node_with_keys(
         if let Some(key) = definition_key(node) {
             pruned_keys.insert(key);
         }
-        return None;
+        return prune_nested_definitions(node, reachable, pruned_names, pruned_keys);
     }
 
     let mut retained = node.clone();
@@ -1863,7 +1863,37 @@ fn prune_node_with_keys(
         | WrappedNode::ModuleEnd { .. } => {},
     }
 
-    Some(retained)
+    vec![retained]
+}
+
+/// Keep what the parser nested beneath a rule that is being pruned.
+///
+/// The rule tree hangs every following directive and rule beneath the
+/// rule that precedes it, so dropping a pruned rule wholesale would also
+/// drop the imports and definitions that merely follow it in the file.
+fn prune_nested_definitions(
+    node: &WrappedNode,
+    reachable: &HashSet<String>,
+    pruned_names: &mut HashSet<String>,
+    pruned_keys: &mut HashSet<DefinitionKey>,
+) -> Vec<WrappedNode> {
+    let WrappedNode::RuleLine { children, .. } = node else {
+        return Vec::new();
+    };
+    let nested: Vec<WrappedNode> = children
+        .iter()
+        .filter(|child| {
+            matches!(
+                child,
+                WrappedNode::RuleLine { .. }
+                    | WrappedNode::Directive { .. }
+                    | WrappedNode::ModuleStart { .. }
+                    | WrappedNode::ModuleEnd { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    prune_nodes_with_keys(&nested, reachable, pruned_names, pruned_keys, true)
 }
 
 /// Extract a [`DefinitionKey`] from a top-level `RuleLine` node.
@@ -1910,7 +1940,7 @@ fn prune_directive_children_with_keys(
     let wanted = directive_imported_names(directive);
     children
         .iter()
-        .filter_map(|child| {
+        .flat_map(|child| {
             if let Some(names) = &wanted {
                 prune_named_import_node_with_keys(
                     child,
@@ -1941,7 +1971,7 @@ fn prune_named_import_node_with_keys(
     pruned_names: &mut HashSet<String>,
     pruned_keys: &mut HashSet<DefinitionKey>,
     inherited_prunable: bool,
-) -> Option<WrappedNode> {
+) -> Vec<WrappedNode> {
     // Use the *full* name (including the generic parameter list) so a
     // generic rule and a plain rule with the same base name are
     // distinguished.  Without this, an imported generic `all<keytype>`
@@ -1971,7 +2001,7 @@ fn prune_named_import_node_with_keys(
             if let Some(key) = definition_key(node) {
                 pruned_keys.insert(key);
             }
-            return None;
+            return prune_nested_definitions(node, reachable, pruned_names, pruned_keys);
         }
     }
 
@@ -1988,7 +2018,7 @@ fn prune_named_import_node_with_keys(
         | WrappedNode::ModuleEnd { .. } => {},
     }
 
-    Some(retained)
+    vec![retained]
 }
 
 /// Prune directive children using import semantics when metadata is absent.
@@ -2006,9 +2036,11 @@ fn prune_directive_children(
     let wanted = directive_imported_names(directive);
     children
         .iter()
-        .filter_map(|child| {
+        .flat_map(|child| {
             if let Some(names) = &wanted {
                 prune_named_import_node(child, names, reachable, pruned_names, inherited_prunable)
+                    .into_iter()
+                    .collect::<Vec<_>>()
             } else {
                 prune_node(
                     child,

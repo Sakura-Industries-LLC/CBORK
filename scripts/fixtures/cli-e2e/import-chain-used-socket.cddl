@@ -1,0 +1,4 @@
+; The importing schema uses the socket that the imported library fills.
+root = { $$sock }
+
+;# import "./import-chain-socket-lib.cddl"
