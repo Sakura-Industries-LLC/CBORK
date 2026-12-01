@@ -1,0 +1,3 @@
+; A group taken as a choice with `&` is one array item.
+root = [ s : &codes ]
+codes = ( a : 0, b : 1 )

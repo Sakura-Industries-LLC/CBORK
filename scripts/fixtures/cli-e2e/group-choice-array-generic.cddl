@@ -1,0 +1,3 @@
+; A generic group taken as a choice with `&` is one array item.
+root = [ s : &codes<1>, uint ]
+codes<last> = ( a : 0, b : last )
