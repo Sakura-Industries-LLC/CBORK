@@ -1,0 +1,5 @@
+; The main schema defines a rule the imported library does not have.
+r = hsd / [ qq ]
+qq = 3
+
+;# import "./private-name-lib.cddl"

@@ -50,6 +50,19 @@ pub(crate) fn normalize_definition_strengths(compiled: &mut CompiledCDDL) {
         .collect::<HashSet<_>>();
     let consumer_references =
         collect_consumer_references(&compiled.user_nodes, &consumer_source_path);
+    let mut consumer_definitions = HashSet::new();
+    collect_consumer_definition_names(
+        &compiled.user_nodes,
+        &consumer_source_path,
+        &mut consumer_definitions,
+    );
+    let mut imported_references = HashSet::new();
+    collect_imported_references(
+        &compiled.user_nodes,
+        &consumer_source_path,
+        &consumer_definitions,
+        &mut imported_references,
+    );
     collect_definition_strength_actions(
         &compiled.user_nodes,
         &mut seen,
@@ -57,12 +70,21 @@ pub(crate) fn normalize_definition_strengths(compiled: &mut CompiledCDDL) {
         &consumer_source_path,
         &consumer_directive_names,
         &consumer_references,
+        &imported_references,
     );
 
     let mut prune_keys = HashSet::new();
     for action in pending {
         match action.kind {
             DefinitionActionKind::PruneOnly => {
+                prune_keys.insert(action.target.key.clone());
+            },
+            DefinitionActionKind::ImportConflict => {
+                push_import_conflict_diagnostic(
+                    &mut compiled.warnings,
+                    &action.kept,
+                    &action.target.origin,
+                );
                 prune_keys.insert(action.target.key.clone());
             },
             DefinitionActionKind::Redundant => {
@@ -492,6 +514,9 @@ pub(crate) struct DefinitionKey {
 enum DefinitionActionKind {
     /// Remove the target definition without further diagnostic.
     PruneOnly,
+    /// The importer redefines, with another value, a rule that the
+    /// imported file itself relies on.
+    ImportConflict,
     /// The kept definition has a stronger binding; the target is redundant.
     Redundant,
     /// Both definitions have the same strength; this is a conflict.
@@ -514,7 +539,9 @@ struct DefinitionAction {
 ///
 /// * `(strong, weak)` and `(weak, strong)` — the weaker side is silently pruned
 ///   (`PruneOnly`) and the stronger one is kept.  This is the "importer-wins" path for
-///   `;@ CBORK: Library` files.
+///   `;@ CBORK: Library` files.  When the signatures differ and other imported rules use
+///   the weaker definition, replacing it would change what the imported file means, so it
+///   is an `ImportConflict` error that asks for a namespaced import instead.
 /// * `(weak, weak)` with matching signatures — `Redundant` warning.
 /// * `(weak, weak)` with different signatures — `Conflict` error.
 /// * `(strong, strong)` with matching signatures — `Redundant` (multiple identical `=`
@@ -532,6 +559,7 @@ fn collect_definition_strength_actions(
     consumer_source_path: &std::path::Path,
     consumer_directive_names: &HashSet<String>,
     consumer_references: &HashSet<String>,
+    imported_references: &HashSet<String>,
 ) {
     for node in nodes {
         let Some(site) = normalized_definition_site(node) else {
@@ -542,6 +570,7 @@ fn collect_definition_strength_actions(
                 consumer_source_path,
                 consumer_directive_names,
                 consumer_references,
+                imported_references,
             );
             continue;
         };
@@ -560,6 +589,7 @@ fn collect_definition_strength_actions(
                     consumer_source_path,
                     consumer_directive_names,
                     consumer_references,
+                    imported_references,
                 );
                 continue;
             }
@@ -606,7 +636,12 @@ fn collect_definition_strength_actions(
                 } else {
                     (previous.clone(), site.clone())
                 };
-                (DefinitionActionKind::PruneOnly, kept, target)
+                let kind = if !signatures_match && imported_references.contains(&target.name) {
+                    DefinitionActionKind::ImportConflict
+                } else {
+                    DefinitionActionKind::PruneOnly
+                };
+                (kind, kept, target)
             } else if signatures_match {
                 (
                     DefinitionActionKind::Redundant,
@@ -640,6 +675,7 @@ fn collect_definition_strength_actions(
             consumer_source_path,
             consumer_directive_names,
             consumer_references,
+            imported_references,
         );
     }
 }
@@ -653,6 +689,7 @@ fn recurse_into(
     consumer_source_path: &std::path::Path,
     consumer_directive_names: &HashSet<String>,
     consumer_references: &HashSet<String>,
+    imported_references: &HashSet<String>,
 ) {
     match node {
         WrappedNode::RuleLine { children, .. }
@@ -665,12 +702,118 @@ fn recurse_into(
                 consumer_source_path,
                 consumer_directive_names,
                 consumer_references,
+                imported_references,
             );
         },
         WrappedNode::Comment { .. }
         | WrappedNode::ModuleStart { .. }
         | WrappedNode::ModuleEnd { .. } => {},
     }
+}
+
+/// Gather the names of the rules the consumer file defines itself.
+fn collect_consumer_definition_names(
+    nodes: &[WrappedNode],
+    consumer_source_path: &Path,
+    out: &mut HashSet<String>,
+) {
+    for node in nodes {
+        match node {
+            WrappedNode::RuleLine {
+                children, origin, ..
+            } => {
+                if origin.source_path == consumer_source_path
+                    && let Some(name) = rule_name(node)
+                {
+                    out.insert(name);
+                }
+                collect_consumer_definition_names(children, consumer_source_path, out);
+            },
+            WrappedNode::Directive { children, .. } | WrappedNode::Syntax { children, .. } => {
+                collect_consumer_definition_names(children, consumer_source_path, out);
+            },
+            WrappedNode::Comment { .. }
+            | WrappedNode::ModuleStart { .. }
+            | WrappedNode::ModuleEnd { .. } => {},
+        }
+    }
+}
+
+/// Gather every name that a surviving imported rule refers to, other than
+/// its own.  An imported rule that the consumer redefines is replaced, so
+/// what it referred to does not count.
+fn collect_imported_references(
+    nodes: &[WrappedNode],
+    consumer_source_path: &Path,
+    consumer_definitions: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    for node in nodes {
+        match node {
+            WrappedNode::RuleLine {
+                children, origin, ..
+            } => {
+                let name = rule_name(node);
+                if origin.source_path != consumer_source_path
+                    && !name
+                        .as_ref()
+                        .is_some_and(|name| consumer_definitions.contains(name))
+                {
+                    let mut refs = HashSet::new();
+                    collect_references_in_node(node, &mut refs);
+                    if let Some(name) = &name {
+                        refs.remove(name);
+                    }
+                    out.extend(refs);
+                }
+                collect_imported_references(
+                    children,
+                    consumer_source_path,
+                    consumer_definitions,
+                    out,
+                );
+            },
+            WrappedNode::Directive { children, .. } | WrappedNode::Syntax { children, .. } => {
+                collect_imported_references(
+                    children,
+                    consumer_source_path,
+                    consumer_definitions,
+                    out,
+                );
+            },
+            WrappedNode::Comment { .. }
+            | WrappedNode::ModuleStart { .. }
+            | WrappedNode::ModuleEnd { .. } => {},
+        }
+    }
+}
+
+/// Report an importer rule that redefines a rule its import relies on.
+fn push_import_conflict_diagnostic(
+    warnings: &mut Vec<Diagnostic>,
+    local: &NormalizedDefinitionSite,
+    imported: &SourceOrigin,
+) {
+    let name = &local.name;
+    warnings.push(Diagnostic {
+        code: "E014",
+        level: DiagnosticLevel::Error,
+        message: format!(
+            "conflicting definition of `{name}` at {}:{}:{}; the imported file defines and uses \
+             its own `{name}` at {}:{}:{}; import that file under a namespace (`;# import ... \
+             as <name>`) so both definitions can coexist",
+            local.origin.source_path.display(),
+            local.origin.line,
+            local.origin.column,
+            imported.source_path.display(),
+            imported.line,
+            imported.column,
+        ),
+        source_file: Some(local.origin.source_path.clone()),
+        span: Some(local.span.clone()),
+        previous_origin: Some(imported.clone()),
+        related: Vec::new(),
+    });
 }
 
 /// Creates a normalized definition site from a node, if it represents a top-level
@@ -748,40 +891,59 @@ fn prune_definition_keys(
     nodes: &mut Vec<WrappedNode>,
     prune_keys: &HashSet<DefinitionKey>,
 ) {
-    nodes.retain_mut(|node| retain_definition_node(node, prune_keys));
+    let original = std::mem::take(nodes);
+    for node in original {
+        retain_definition_node(node, prune_keys, nodes);
+    }
 }
 
-/// Retains a definition node that should survive pruning.
+/// Push a definition node that should survive pruning onto `kept`.
+///
+/// The rule tree hangs every following directive and rule beneath the
+/// rule that precedes it, so a removed rule hands those on to its parent
+/// rather than taking the imports that follow it out of the schema.
 fn retain_definition_node(
-    node: &mut WrappedNode,
+    mut node: WrappedNode,
     prune_keys: &HashSet<DefinitionKey>,
-) -> bool {
-    let node_name = top_level_rule_name(node);
-    match node {
+    kept: &mut Vec<WrappedNode>,
+) {
+    let node_name = top_level_rule_name(&node);
+    match &mut node {
         WrappedNode::RuleLine {
             children, origin, ..
         } => {
-            if let Some(name) = node_name {
-                let key = DefinitionKey {
+            let removed = node_name.is_some_and(|name| {
+                prune_keys.contains(&DefinitionKey {
                     name,
                     source_path: origin.source_path.clone(),
                     line: origin.line,
                     column: origin.column,
-                };
-                if prune_keys.contains(&key) {
-                    return false;
+                })
+            });
+            if removed {
+                for child in std::mem::take(children) {
+                    if matches!(
+                        child,
+                        WrappedNode::RuleLine { .. }
+                            | WrappedNode::Directive { .. }
+                            | WrappedNode::ModuleStart { .. }
+                            | WrappedNode::ModuleEnd { .. }
+                    ) {
+                        retain_definition_node(child, prune_keys, kept);
+                    }
                 }
+                return;
             }
-            children.retain_mut(|child| retain_definition_node(child, prune_keys));
+            prune_definition_keys(children, prune_keys);
         },
         WrappedNode::Directive { children, .. } | WrappedNode::Syntax { children, .. } => {
-            children.retain_mut(|child| retain_definition_node(child, prune_keys));
+            prune_definition_keys(children, prune_keys);
         },
         WrappedNode::Comment { .. }
         | WrappedNode::ModuleStart { .. }
         | WrappedNode::ModuleEnd { .. } => {},
     }
-    true
+    kept.push(node);
 }
 
 /// Build a structural definition site for a rule node, scoped to the

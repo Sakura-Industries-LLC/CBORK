@@ -1,0 +1,5 @@
+; The main schema defines a rule with the name of a private rule of the imported library.
+r = hsd / [ pp ]
+pp = 3
+
+;# import "./private-name-lib.cddl"

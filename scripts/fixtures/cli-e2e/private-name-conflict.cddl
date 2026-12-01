@@ -1,0 +1,5 @@
+; The main schema redefines, with another value, a rule of a library imported without a namespace.
+r = hsd / [ pp ]
+pp = 5
+
+;# import "./private-name-lib.cddl"

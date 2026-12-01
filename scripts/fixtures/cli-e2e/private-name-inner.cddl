@@ -1,0 +1,3 @@
+;@ CBORK: Library
+;@ CBORK: Export
+locs = [ + uint ]

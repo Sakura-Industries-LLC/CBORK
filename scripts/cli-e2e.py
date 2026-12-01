@@ -106,6 +106,24 @@ for schema in ("import-chain", "import-chain-socket", "import-chain-plug", "impo
         code, out, err = run("validate", fixtures / f"{schema}.cddl", fixtures / f"import-chain-{vector}.cbor")
         assert (code == 0) == expected, (schema, vector, code, out, err)
 
+# A main-schema rule named like a library's private rule leaves the library's imports intact.
+for schema in ("private-name-distinct", "private-name-shared"):
+    for vector, expected in (("match", True), ("optional", True), ("array", True), ("text-loc", False)):
+        code, out, err = run("validate", fixtures / f"{schema}.cddl", fixtures / f"private-name-{vector}.cbor")
+        assert (code == 0) == expected, (schema, vector, code, out, err)
+
+# Redefining a rule that an un-namespaced import relies on is a conflict that asks for a namespace.
+code, out, err = run("lint", fixtures / "private-name-conflict.cddl", "--no-banner")
+assert code != 0 and "E014" in out + err and "under a namespace" in out + err, (code, out, err)
+for schema in ("private-name-shared", "private-name-namespaced"):
+    code, out, err = run("lint", fixtures / f"{schema}.cddl", "--no-banner")
+    assert code == 0 and "E014" not in out + err, (schema, code, out, err)
+for vector, expected in (("optional", True), ("five", True), ("array", False)):
+    code, out, err = run(
+        "validate", fixtures / "private-name-namespaced.cddl", fixtures / f"private-name-{vector}.cbor"
+    )
+    assert (code == 0) == expected, (vector, code, out, err)
+
 code, out, err = run("lint", "cddl/vectors/project/positive/plain_vs_generic_collision_unreferenced_generic.cddl")
 assert code == 0, (code, out, err)
 code, out, err = run("lint", "--strict", "cddl/vectors/project/semantic-errors/import_non_library_warns.cddl")
