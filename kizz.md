@@ -88,11 +88,14 @@ cargo("+nightly", "fmt", "--all", mode)
 
 Cargo steps track workspace inputs, `Cargo.lock`, and build artifacts.
 They ignore Cargo's registry cache, global cache bookkeeping, and generated compiler state.
+Only the native and release builds write final artifacts to `target/kizz`.
+Lints and tests share the intermediate files there and write their own final artifacts to `target/kizz/clippy`
+and `target/kizz/nextest`.
 
 ```starlark ci fix name=clippy
-load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
+load("scripts/kizz/rust.star", "cargo", "check_dirs")
 
-options = ["--workspace", "--all-targets", "--locked", "--release", "--target-dir", TARGET_DIR]
+options = ["--workspace", "--all-targets", "--locked", "--release", check_dirs("clippy")]
 if "fix" in task.selected:
     # A bind-mounted Git worktree can point to metadata outside the container.
     cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", options)
@@ -149,13 +152,11 @@ cargo("deny", "--locked", "check", "licenses", "bans", ignore = ["/etc/hosts"])
 ## Rust tests
 
 ```starlark ci name=rust-tests
-load("scripts/kizz/rust.star", "TARGET_DIR", "cargo")
+load("scripts/kizz/rust.star", "cargo", "check_dirs")
 
-# Cargo switches this executable between the workspace test build and the native CLI build.
-# Nextest builds its own executable before running tests, so the previous executable is irrelevant.
 cargo(
-    "nextest", "run", "--workspace", "--release", "--locked", "--target-dir", TARGET_DIR,
-    ignore = ["/etc/hosts", "/tmp", "/tmp/**", "./" + TARGET_DIR + "/release/cbork"],
+    "nextest", "run", "--workspace", "--release", "--locked", check_dirs("nextest"),
+    ignore = ["/etc/hosts", "/tmp", "/tmp/**"],
 )
 ```
 
