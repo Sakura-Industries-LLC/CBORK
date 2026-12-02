@@ -1,0 +1,8 @@
+;@ CBORK: Library
+;@ CBORK: Export
+hsd = { + 0..9 => hl }
+hl = { dst => locs, ? pp => tstr }
+dst = 0
+pp = 3
+
+;# import "./private-name-inner.cddl"

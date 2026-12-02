@@ -1493,9 +1493,18 @@ fn validate_type2(
                     _ => None,
                 }
             })
-            .and_then(|node| node_children_find(node, "group"));
+            .and_then(|node| node_children_find(node, "group"))
+            // `&( ... )` carries its group inline.
+            .or_else(|| node_children_find(node, "group"));
         if let Some(group) = group
-            && validate_group_scalar_choice(compiled, definitions, group, value, path)
+            && validate_group_scalar_choice(
+                compiled,
+                definitions,
+                group,
+                value,
+                path,
+                &mut Vec::new(),
+            )
         {
             return;
         }
@@ -1593,13 +1602,49 @@ fn validate_group_scalar_choice(
     group: &WrappedNode,
     value: &Value,
     path: &mut Vec<PathStep>,
+    visiting: &mut Vec<String>,
 ) -> bool {
     for choice in group_children(group, "grpchoice") {
         if let Some(entries) = extract_grpent_nodes(choice) {
             for entry in entries {
                 if let Some(body) = find_grpent_body(entry) {
                     if matches!(body, WrappedNode::Syntax { rule, .. } if rule == "group") {
-                        if validate_group_scalar_choice(compiled, definitions, body, value, path) {
+                        if validate_group_scalar_choice(
+                            compiled,
+                            definitions,
+                            body,
+                            value,
+                            path,
+                            visiting,
+                        ) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    // A group named as an entry contributes its own members.
+                    if find_memberkey(entry).is_none()
+                        && let Some(name) = bare_reference_name(body)
+                        && !visiting.iter().any(|seen| seen == name)
+                        && let Some(nested) = definitions
+                            .get(name)
+                            .and_then(|node| rule_rhs_or_self(node))
+                            .filter(|rhs| {
+                                matches!(rhs, WrappedNode::Syntax { rule, .. }
+                                    if rule == "grpent" || rule == "group")
+                            })
+                            .and_then(|rhs| node_children_find(rhs, "group"))
+                    {
+                        visiting.push(name.to_owned());
+                        let matched = validate_group_scalar_choice(
+                            compiled,
+                            definitions,
+                            nested,
+                            value,
+                            path,
+                            visiting,
+                        );
+                        visiting.pop();
+                        if matched {
                             return true;
                         }
                         continue;
@@ -1625,6 +1670,33 @@ fn validate_group_scalar_choice(
         }
     }
     false
+}
+
+/// Return the name when a group entry body is nothing but a rule reference.
+fn bare_reference_name(node: &WrappedNode) -> Option<&str> {
+    let WrappedNode::Syntax {
+        rule,
+        text,
+        children,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    match rule.as_str() {
+        "typename" | "groupname" => Some(text.trim()),
+        "type" | "type1" | "type2" | "grpent" => {
+            let mut syntax = children
+                .iter()
+                .filter(|child| matches!(child, WrappedNode::Syntax { .. }));
+            let only = syntax.next()?;
+            if syntax.next().is_some() || text.trim() != child_text(only).trim() {
+                return None;
+            }
+            bare_reference_name(only)
+        },
+        _ => None,
+    }
 }
 
 /// Validate a `group` node.

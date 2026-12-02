@@ -1,0 +1,4 @@
+; The same chain, where the imported library also fills a group socket.
+root = { outer }
+
+;# import "./import-chain-socket-lib.cddl"

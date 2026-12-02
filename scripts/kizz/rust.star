@@ -20,6 +20,8 @@ def cargo_ignores(cwd):
         "/**/build/cbork/*/out/{cbork,cbork.exe}",
         "/**/build/*/*/out/*.d",
         "/**/build/*/*/out/*.rmeta",  # cspell:ignore rmeta
+        # Cargo reads each dependency-info file to decide freshness, then rewrites it.
+        "/**/release/*.d",
     ]]
     # Cargo subcommands such as cargo-deny also run metadata in Cargo's default target directory.
     patterns.append(cwd + "/target/.rustc_info.json")
@@ -40,6 +42,15 @@ def cargo_ignores(cwd):
             "/.package-cache-mutate",
         ]])
     return patterns
+
+def check_dirs(name):
+    # Only the final build writes its artifacts to TARGET_DIR. Every other
+    # Cargo command shares the intermediate files there and keeps its own
+    # final artifacts apart, so no two commands produce the same output file.
+    return [
+        "--target-dir", TARGET_DIR + "/" + name,
+        "--config", "build.build-dir=\"" + TARGET_DIR + "\"",
+    ]
 
 def build_native():
     cargo("build", "--release", "--locked", "-p", "cbork", "--target-dir", TARGET_DIR)

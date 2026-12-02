@@ -1,0 +1,3 @@
+;@ CBORK: Library
+;@ CBORK: Export
+inner = { + uint => int }

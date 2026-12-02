@@ -1,0 +1,5 @@
+; The same redefinition is fine when the library is imported under a namespace.
+r = lib.hsd / [ pp ]
+pp = 5
+
+;# import "./private-name-lib.cddl" as lib

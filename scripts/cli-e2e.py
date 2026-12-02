@@ -75,6 +75,17 @@ for schema, vector, expected in (
     ("group-choice-array-generic", "-b", True),
     ("group-choice-array-generic", "-both", False),
     ("group-choice-array-generic", "-other", False),
+    ("group-choice-nested", "-a", True),
+    ("group-choice-nested", "-b", True),
+    ("group-choice-nested", "-c", True),
+    ("group-choice-nested", "-other", False),
+    ("group-choice-nested-array", "-a", True),
+    ("group-choice-nested-array", "-c", True),
+    ("group-choice-nested-array", "-other", False),
+    ("group-choice-nested-array", "-two", False),
+    ("group-choice-inline", "-base", True),
+    ("group-choice-inline", "-added", True),
+    ("group-choice-inline", "-other", False),
     ("generic-arg-control", "-two", True),
     ("generic-arg-control", "-one", False),
     ("negative-literal", "-match", True),
@@ -88,6 +99,30 @@ for schema, vector, expected in (
 for schema in ("doc-generic-group-lib", "doc-generic-group-import"):
     code, out, err = run("lint", "--doc", "--doc-internal=yes", fixtures / f"{schema}.cddl", "--no-banner")
     assert code == 0 and "E034" not in out + err, (schema, code, out, err)
+
+# A library's own imports survive when the library also fills a socket.
+for schema in ("import-chain", "import-chain-socket", "import-chain-plug", "import-chain-used-socket"):
+    for vector, expected in (("match", True), ("scalar", False)):
+        code, out, err = run("validate", fixtures / f"{schema}.cddl", fixtures / f"import-chain-{vector}.cbor")
+        assert (code == 0) == expected, (schema, vector, code, out, err)
+
+# A main-schema rule named like a library's private rule leaves the library's imports intact.
+for schema in ("private-name-distinct", "private-name-shared"):
+    for vector, expected in (("match", True), ("optional", True), ("array", True), ("text-loc", False)):
+        code, out, err = run("validate", fixtures / f"{schema}.cddl", fixtures / f"private-name-{vector}.cbor")
+        assert (code == 0) == expected, (schema, vector, code, out, err)
+
+# Redefining a rule that an un-namespaced import relies on is a conflict that asks for a namespace.
+code, out, err = run("lint", fixtures / "private-name-conflict.cddl", "--no-banner")
+assert code != 0 and "E014" in out + err and "under a namespace" in out + err, (code, out, err)
+for schema in ("private-name-shared", "private-name-namespaced"):
+    code, out, err = run("lint", fixtures / f"{schema}.cddl", "--no-banner")
+    assert code == 0 and "E014" not in out + err, (schema, code, out, err)
+for vector, expected in (("optional", True), ("five", True), ("array", False)):
+    code, out, err = run(
+        "validate", fixtures / "private-name-namespaced.cddl", fixtures / f"private-name-{vector}.cbor"
+    )
+    assert (code == 0) == expected, (vector, code, out, err)
 
 code, out, err = run("lint", "cddl/vectors/project/positive/plain_vs_generic_collision_unreferenced_generic.cddl")
 assert code == 0, (code, out, err)
