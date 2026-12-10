@@ -77,6 +77,21 @@ See [Kizz build and checks](kizz.md) for tool requirements and build commands.
 Run `kizz build ci` for CI checks, including Markdown, spelling, and dependency licenses and bans.
 Run `kizz run fix-ci` to apply fixes and check the workspace in the development environment.
 
+## Git Worktrees
+
+* Always create worktrees with relative links,
+  so they keep working when the repository and worktree directories are mounted at different absolute paths
+  (for example inside and outside a container):
+
+  ```sh
+  git worktree add --relative-paths -b <branch> <relative-path-to-worktree> <base>
+  ```
+
+* Plain `git worktree add` writes absolute paths.
+  After creating a worktree, check that both link files hold relative paths: the worktree's `.git` file
+  (`gitdir: ...`) and `.git/worktrees/<name>/gitdir` in this checkout.
+  Rewrite either file with a relative path if it is absolute, then confirm with `git worktree list`.
+
 ## Things to Avoid
 
 * Do not:

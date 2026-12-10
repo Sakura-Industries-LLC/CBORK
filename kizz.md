@@ -26,14 +26,14 @@ Both `ci` and `fix` use nightly rustfmt for the workspace's formatting options.
 
 In the development container, `ci` reports every mismatched pin and every tool missing from `/toolchain/mise.toml`.
 The `fix` target updates only versions of tools declared in both files and still fails for unvendored tools.
-Outside the container, or without the image manifest, the task does nothing.
+The task runs only when `SAKURA_DEV_WORKSPACE=1` and the image manifest exists.
 
 ```starlark ci fix name=sync-mise
-load("scripts/kizz/common.star", "command")
+load("scripts/kizz/common.star", "python")
 
 env.inherit("SAKURA_DEV_WORKSPACE")
 mode = "fix" if "fix" in task.selected else "check"
-command("python3", "scripts/sync-mise.py", mode)
+python("scripts/sync-mise.py", mode)
 ```
 
 ## Fix and check in the development environment
@@ -96,11 +96,12 @@ and `target/kizz/nextest`.
 load("scripts/kizz/rust.star", "cargo", "check_dirs")
 
 options = ["--workspace", "--all-targets", "--locked", "--release", check_dirs("clippy")]
+ignore = ["/etc/hosts"] if env.caller("SAKURA_DEV_WORKSPACE", "") == "1" else []
 if "fix" in task.selected:
     # A bind-mounted Git worktree can point to metadata outside the container.
-    cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", options)
+    cargo("clippy", "--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", options, ignore = ignore)
     cargo("+nightly", "fmt", "--all")
-cargo("clippy", options, "--", "-D", "warnings")
+cargo("clippy", options, "--", "-D", "warnings", ignore = ignore)
 ```
 
 ## Markdown
@@ -117,9 +118,9 @@ command("rumdl", "check", "--no-cache", mode, ".")
 The `fix` target sorts the project dictionary and removes exact duplicate entries.
 
 ```starlark fix name=project-dictionary
-load("scripts/kizz/common.star", "command")
+load("scripts/kizz/common.star", "python")
 
-command("python3", "-c", """
+python("-c", """
 # cspell:ignore pathlib splitlines
 from pathlib import Path
 

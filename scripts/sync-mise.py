@@ -96,10 +96,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("check", "fix"))
     args = parser.parse_args()
-    in_container = os.getenv("SAKURA_DEV_WORKSPACE") == "1" or any(
-        Path(marker).exists() for marker in ("/.dockerenv", "/run/.containerenv")
-    )
-    if not in_container or not IMAGE_MISE.is_file():
+    if os.getenv("SAKURA_DEV_WORKSPACE") != "1" or not IMAGE_MISE.is_file():
         return 0
     try:
         return sync(ROOT / "mise.toml", IMAGE_MISE, fix=args.mode == "fix")

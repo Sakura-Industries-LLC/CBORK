@@ -15,7 +15,7 @@ use console::{Emoji, style};
 use crate::{
     agent_skills, decode,
     diagnostics::{has_error_diagnostics, print_compiler_diagnostics},
-    lint, render, rfc, ui, validate, why, xref,
+    docs, lint, render, rfc, ui, validate, why, xref,
 };
 
 /// Global `cbork` options.
@@ -82,7 +82,7 @@ impl Cli {
             Command::Validate(args) => args.exec(matches!(self.color, ColorMode::Never)),
             Command::Explain(args) => args.exec_stub("explain"),
             Command::Coverage(args) => args.exec_stub("coverage"),
-            Command::Docs(args) => args.exec_stub("docs"),
+            Command::Docs(args) => args.exec(),
             Command::Lsp(args) => args.exec_stub("lsp"),
             Command::Agent(args) => args.exec(),
         };
@@ -118,7 +118,7 @@ enum Command {
     Explain(Explain),
     /// Report schema coverage.
     Coverage(Coverage),
-    /// Emit schema documentation.
+    /// Render schema documentation to Markdown.
     Docs(Docs),
     /// Launch the language server.
     Lsp(Lsp),
@@ -609,7 +609,33 @@ macro_rules! stub_library_command {
 stub_command!(Fmt, "Format and normalize source CDDL.");
 stub_library_command!(Explain, "Explain schema behavior in human terms.");
 stub_command!(Coverage, "Measure schema/vector coverage.");
-stub_library_command!(Docs, "Generate schema documentation output.");
+
+/// Render CDDL documentation to Markdown: `;!` documentation comments
+/// become Markdown prose and all other CDDL content is written in fenced
+/// `cddl` code blocks, one `<name>.md` file per input file.
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(command)]
+struct Docs {
+    /// Also write one `<name>-<rule>.md` file per rule defined in each file.
+    #[bpaf(long)]
+    detailed: bool,
+
+    /// Directory to write the Markdown files into; created when missing.
+    #[bpaf(short('o'), long("output"), argument("DIR"))]
+    output: PathBuf,
+
+    /// CDDL file, or directory of CDDL files, to render.
+    #[bpaf(positional("PATH"))]
+    path: PathBuf,
+}
+
+impl Docs {
+    /// Execute the docs command.
+    fn exec(self) -> bool {
+        docs::exec(&self.path, &self.output, self.detailed)
+    }
+}
+
 stub_command!(Lsp, "Start the CDDL language server.");
 
 /// Render the effective CDDL schema the compiler actually reasons about:
@@ -993,6 +1019,52 @@ mod tests {
             },
             _ => panic!("expected validate command"),
         }
+    }
+
+    #[test]
+    fn parses_docs_command() {
+        let plain = cli()
+            .run_inner(&["docs", "--output", "out", "file.cddl"])
+            .expect("docs command should parse");
+        match plain.command {
+            Command::Docs(args) => {
+                assert!(!args.detailed);
+                assert_eq!(args.output, PathBuf::from("out"));
+                assert_eq!(args.path, PathBuf::from("file.cddl"));
+            },
+            _ => panic!("expected docs command"),
+        }
+
+        let detailed = cli()
+            .run_inner(&["docs", "-o", "out", "--detailed", "file.cddl"])
+            .expect("docs -o --detailed should parse");
+        match detailed.command {
+            Command::Docs(args) => {
+                assert!(args.detailed);
+                assert_eq!(args.output, PathBuf::from("out"));
+                assert_eq!(args.path, PathBuf::from("file.cddl"));
+            },
+            _ => panic!("expected docs command"),
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_or_unknown_docs_options() {
+        for args in [
+            &["docs", "file.cddl"][..],
+            &["docs", "--output", "out"][..],
+            &["docs", "--library", "--output", "out", "file.cddl"][..],
+        ] {
+            assert!(cli().run_inner(args).is_err(), "{args:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn explain_still_accepts_library() {
+        let parsed = cli()
+            .run_inner(&["explain", "--library", "file.cddl"])
+            .expect("explain --library should parse");
+        assert!(matches!(parsed.command, Command::Explain(_)));
     }
 
     #[test]

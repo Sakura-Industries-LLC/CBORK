@@ -13,6 +13,7 @@ pub mod agent_skills;
 pub mod cli;
 pub mod decode;
 pub mod diagnostics;
+pub mod docs;
 pub mod lint;
 pub mod render;
 pub mod render_abnf_breakdown;

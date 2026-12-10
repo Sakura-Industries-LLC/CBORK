@@ -253,4 +253,39 @@ if schema.is_file() and vector.is_file():
     assert code == 0 and all(x in text for x in (": OK", "// ABNF:", "ml-kem-768-x25519-public-key",
                                                 "ml-kem-768-public-key", "x25519-public-key")), (code, text)
 
+# `docs` renders one documented file to `<output>/<stem>.md`.
+docs_fixtures = root / "crates/cbork/tests/fixtures/docs"
+with tempfile.TemporaryDirectory(prefix="cbork-cli-docs-") as tmp:
+    output = Path(tmp) / "out"
+    code, out, err = run("docs", "--output", output, docs_fixtures / "input/schema.cddl")
+    assert code == 0, (code, out, err)
+    written = sorted(p.relative_to(output) for p in output.rglob("*") if p.is_file())
+    assert written == [Path("schema.md")], written
+    expected = (docs_fixtures / "expected/file/schema.md").read_bytes()
+    assert (output / "schema.md").read_bytes() == expected, (out, err)
+
+# `docs` on a directory mirrors every discovered `.cddl` file beneath `<output>`.
+with tempfile.TemporaryDirectory(prefix="cbork-cli-docs-dir-") as tmp:
+    output = Path(tmp) / "out"
+    code, out, err = run("docs", "--output", output, docs_fixtures / "input")
+    assert code == 0, (code, out, err)
+    expected_root = docs_fixtures / "expected/dir"
+    written = sorted(p.relative_to(output) for p in output.rglob("*") if p.is_file())
+    expected_files = sorted(p.relative_to(expected_root) for p in expected_root.rglob("*") if p.is_file())
+    assert written == expected_files, (written, expected_files)
+    for rel in expected_files:
+        assert (output / rel).read_bytes() == (expected_root / rel).read_bytes(), rel
+
+# `docs --detailed` also writes one `<stem>-<rule>.md` per rule beside each `<stem>.md`.
+with tempfile.TemporaryDirectory(prefix="cbork-cli-docs-detailed-") as tmp:
+    output = Path(tmp) / "out"
+    code, out, err = run("docs", "--detailed", "--output", output, docs_fixtures / "input")
+    assert code == 0, (code, out, err)
+    expected_root = docs_fixtures / "expected/dir-detailed"
+    written = sorted(p.relative_to(output) for p in output.rglob("*") if p.is_file())
+    expected_files = sorted(p.relative_to(expected_root) for p in expected_root.rglob("*") if p.is_file())
+    assert written == expected_files, (written, expected_files)
+    for rel in expected_files:
+        assert (output / rel).read_bytes() == (expected_root / rel).read_bytes(), rel
+
 print("CBORK CLI end-to-end checks passed")

@@ -70,7 +70,7 @@ pub use pretty::pretty_print;
 pub use resolver::resolve_includes;
 pub use resolver_cache::{CacheWriteError, EntryState, ResolverCache};
 pub use semantic::resolve_constants;
-pub use symbols::{AssignmentKind, RuleHead, SymbolKind};
+pub use symbols::{AssignmentKind, RuleHead, SymbolKind, rule_name};
 pub use transform::{
     ReverseTransformError, SPLICE_MARKER_PREFIX, SyntheticLine, SyntheticLineKind,
     SyntheticMarkdown, collapse_blank_lines, find_splice_markers, reverse_transform, source_line,

@@ -1,11 +1,11 @@
 # cbork
 
-Command-line tool for CDDL linting, validation, and effective CDDL rendering.
+Command-line tool for CDDL linting, validation, effective CDDL rendering, and Markdown documentation rendering.
 
 ## Purpose
 
 `cbork` is the user-facing entry point of the workspace.
-It wraps the parser, compiler, and EDN crates so that `cbork lint`, `cbork render`, `cbork validate`,
+It wraps the parser, compiler, and EDN crates so that `cbork lint`, `cbork render`, `cbork validate`, `cbork docs`,
 and the diagnostic helpers in the crate are all driven by a single binary distributed under `AGPL-3.0-only`.
 The detailed operator matrices and compiler-directive rules are documented in the parent [`README.md`](../../README.md);
 per-command help and command-level options live here.
@@ -27,6 +27,12 @@ cbork validate --schema path/to/schema.cddl path/to/data.cbor
 
 # Validate against a specific top-level rule declared in the schema.
 cbork validate --type payload path/to/schema.cddl path/to/data.cbor
+
+# Render `;!` documentation comments to Markdown files in docs/.
+cbork docs --output docs path/to/schema.cddl
+
+# Render a whole schema tree, plus one file per rule.
+cbork docs --detailed -o docs path/to/schemas/
 ```
 
 `cbork --help` lists every subcommand and option.
@@ -175,6 +181,49 @@ cbork lint --recursive --no-ignore path/
 
 An explicit file path passed to `cbork lint` is always linted,
 even if it would be skipped by an ignore rule during a recursive scan.
+
+### Rendering documentation with `cbork docs`
+
+`cbork docs [--detailed] --output DIR PATH` renders CDDL documentation to Markdown.
+`PATH` and `--output DIR` (short form `-o DIR`) are both required.
+
+Each input file `<name>.cddl` produces `<name>.md`:
+
+* Every standalone `;!` line becomes one Markdown line, with the marker and one optional separator space stripped,
+  exactly as `cbork lint --doc` classifies documentation.
+* Every contiguous run of other lines becomes one fenced code block with the `cddl` info string,
+  holding the source lines verbatim without the run's leading and trailing blank lines.
+  Plain `;` comments, `;@` directives, and `;#` include and import lines stay inside the fence.
+* The fence grows beyond three backticks when the CDDL content itself contains a run of three or more backticks.
+* Nothing else is added: a file without documentation comments renders as a single fence.
+
+When `PATH` is a file, the output is `DIR/<name>.md`.
+When `PATH` is a directory, every `.cddl` file below it is rendered, and the output mirrors the source tree:
+`PATH/a/b.cddl` is written to `DIR/a/b.md`.
+Directory discovery uses the recursive `lint` defaults described above
+(ignore files honored, hidden entries and `.git` skipped); `cbork docs` has no `--hidden` or `--no-ignore` option.
+
+With `--detailed`, each file is also compiled and one `<name>-<rule>.md` file is written beside `<name>.md`
+for every top-level rule defined in that file, including group rules and socket extensions.
+Rules from included or imported files get no file.
+The rule name is used without its generic parameter list, so `COSE_Encrypt0<a, b>` gives `<name>-COSE_Encrypt0.md`.
+Each per-rule file holds the section of `<name>.md` that contains the rule:
+
+* Sections are delimited by level-1 to level-3 headings in the documentation.
+* When the nearest such heading before the rule is a level-3 heading,
+  the section runs from that heading to the next level-1 to level-3 heading or the end of the file,
+  so level-4 subsections are included.
+* Otherwise the section starts at the documentation block bound to the rule, or at the fence holding the rule when it has none.
+* A rule defined more than once gets all its sections in source order.
+
+A file that does not compile still gets `<name>.md`; its per-rule files are skipped and the error is reported.
+
+All output paths are planned before anything is written.
+If two outputs would map to the same path, both sources are reported and nothing is written.
+Missing output directories are created, existing files are overwritten, and other files in `DIR` are left untouched.
+One line is printed for every written file.
+The command exits non-zero when the input is missing or unreadable, a directory has no `.cddl` files,
+a file does not compile in `--detailed` mode, outputs collide, or a file cannot be written.
 
 ## License
 

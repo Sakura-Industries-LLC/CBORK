@@ -73,6 +73,10 @@ message-envelope = [
 
 <!-- rumdl-enable MD040 -->
 
+`cbork docs` renders these comments to Markdown files.
+With `--detailed` it also writes one file per rule, split on level-3 headings,
+so each definition needs its own level-3 heading to get a self-contained file.
+
 ## Definition Comments
 
 A definition comment should cover three things:
