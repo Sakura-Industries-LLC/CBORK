@@ -1,4 +1,4 @@
-load("common.star", "command")
+load("common.star", "command", "python")
 
 TARGET_DIR = "target/kizz"
 
@@ -87,7 +87,7 @@ def build_macos(target):
 def check_cli():
     build_native()
     binary = task.dir + "/" + TARGET_DIR + "/release/cbork"
-    command("python3", "scripts/cli-e2e.py", binary)
+    python("scripts/cli-e2e.py", binary)
     command(binary, "--help")
     for directory in ["cddl/rfc-std", "cddl/vectors/rfc", "cddl/vectors/project/map-key"]:
         command(binary, "lint", "--strict", directory)

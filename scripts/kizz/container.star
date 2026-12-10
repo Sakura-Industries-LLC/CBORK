@@ -6,7 +6,7 @@ def run_dev_kizz(*args):
         env.inherit("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS", "SDKROOT")
         command(
             "kizz", args,
-            env = {"KIZZ_CACHE_DIR": nested_cache_dir()}, untraced = True,
+            env = {"KIZZ_CACHE_DIR": nested_cache_dir(), "SAKURA_DEV_WORKSPACE": "1"}, untraced = True,
         )
         return
 
@@ -20,6 +20,7 @@ def run_dev_kizz(*args):
         runtime, "run", "--rm", "--hostname", "cbork-kizz",
         "-v", task.dir + ":/repo:rw", "-w", "/repo",
         "-e", "KIZZ_CACHE_DIR=/repo/.cache/kizz/container",
+        "-e", "SAKURA_DEV_WORKSPACE=1",
         image, "kizz", args, untraced = True,
     )
 

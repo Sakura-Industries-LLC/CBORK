@@ -347,6 +347,7 @@ frsyuki
 fullyear
 genericarg
 genericparm
+gitdir
 gname
 gned
 gopls
@@ -512,6 +513,7 @@ prunability
 pruneable
 psychurgy
 punct
+pycache
 pyproject
 pyprojects
 qname
