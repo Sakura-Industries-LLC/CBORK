@@ -624,7 +624,7 @@ struct Docs {
     #[bpaf(short('o'), long("output"), argument("DIR"))]
     output: PathBuf,
 
-    /// CDDL file to render.
+    /// CDDL file, or directory of CDDL files, to render.
     #[bpaf(positional("PATH"))]
     path: PathBuf,
 }
