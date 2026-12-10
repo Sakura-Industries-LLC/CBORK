@@ -10,8 +10,9 @@
 //! `tests/fixtures/docs/expected/dir/`. Expected files without a matching
 //! input fail the test too.
 //!
-//! [`cbork::docs::exec`] is run on a single input file into a fresh temporary
-//! directory, and the written tree is compared with `expected/file/`.
+//! [`cbork::docs::exec`] is run on a single input file and on the input
+//! directory, each into a fresh temporary directory, and the written trees are
+//! compared with `expected/file/` and `expected/dir/`.
 
 #![allow(clippy::expect_used, reason = "Allowed in tests")]
 
@@ -163,20 +164,71 @@ fn missing_input_fails_and_writes_nothing() {
 }
 
 #[test]
-fn unsupported_modes_fail_and_write_nothing() {
+fn detailed_mode_fails_and_writes_nothing() {
     let temp = TempDir::new("unsupported");
     let output = temp.0.join("out");
-    assert!(!cbork::docs::exec(
-        &fixtures_dir().join("input"),
-        &output,
-        false
-    ));
     assert!(!cbork::docs::exec(
         &fixtures_dir().join("input/schema.cddl"),
         &output,
         true
     ));
     assert!(!output.exists(), "output directory must not be created");
+}
+
+#[test]
+fn directory_exec_matches_expected_tree() {
+    let temp = TempDir::new("dir");
+    let output = temp.0.join("nested/out");
+    assert!(cbork::docs::exec(
+        &fixtures_dir().join("input"),
+        &output,
+        false
+    ));
+    assert_same_tree(&output, &fixtures_dir().join("expected/dir"));
+}
+
+#[test]
+fn directory_exec_is_deterministic() {
+    let temp = TempDir::new("dir-repeat");
+    let first = temp.0.join("first");
+    let second = temp.0.join("second");
+    let input = fixtures_dir().join("input");
+    assert!(cbork::docs::exec(&input, &first, false));
+    assert!(cbork::docs::exec(&input, &second, false));
+    assert_same_tree(&second, &first);
+}
+
+#[test]
+fn empty_directory_fails_and_writes_nothing() {
+    let temp = TempDir::new("empty");
+    let input = temp.0.join("src");
+    std::fs::create_dir_all(input.join("sub")).expect("create input tree");
+    std::fs::write(input.join("sub/readme.txt"), "not cddl\n").expect("write non-cddl file");
+    let output = temp.0.join("out");
+    assert!(!cbork::docs::exec(&input, &output, false));
+    assert!(!output.exists(), "output directory must not be created");
+}
+
+#[test]
+fn directory_exec_skips_hidden_and_ignored_entries() {
+    let temp = TempDir::new("skip");
+    let input = temp.0.join("src");
+    std::fs::create_dir_all(input.join(".hidden")).expect("create hidden directory");
+    std::fs::create_dir_all(input.join("skipped")).expect("create ignored directory");
+    std::fs::write(input.join("kept.cddl"), "kept = int\n").expect("write kept file");
+    std::fs::write(input.join(".hidden/secret.cddl"), "secret = int\n").expect("write hidden file");
+    std::fs::write(input.join("skipped/gone.cddl"), "gone = int\n").expect("write ignored file");
+    std::fs::write(input.join(".ignore"), "skipped/\n").expect("write ignore file");
+    let output = temp.0.join("out");
+    assert!(cbork::docs::exec(&input, &output, false));
+    assert_eq!(
+        files_below(&output),
+        BTreeSet::from([PathBuf::from("kept.md")])
+    );
+    assert_eq!(
+        std::fs::read_to_string(output.join("kept.md")).expect("readable output"),
+        "```cddl\nkept = int\n```\n"
+    );
 }
 
 #[test]

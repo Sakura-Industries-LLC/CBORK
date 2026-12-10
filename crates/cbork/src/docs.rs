@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use cbork_cddl_compiler::{SyntheticLineKind, transform_to_markdown};
 use console::Emoji;
 
+use crate::lint::{RecursiveScanOptions, discover_cddl_files};
+
 /// Info string written after the opening fence of every CDDL block.
 const FENCE_INFO: &str = "cddl";
 
@@ -97,12 +99,17 @@ pub fn render_markdown(source: &str) -> String {
 
 /// Execute the `cbork docs` subcommand.
 ///
-/// Renders the `.cddl` file at `path` with [`render_markdown`] and writes it to
-/// `<output>/<stem>.md`, creating `output` when it is missing and overwriting an
-/// existing file of that name. Prints one line naming the written file.
+/// For a file `path`, renders it with [`render_markdown`] and writes
+/// `<output>/<stem>.md`. For a directory `path`, renders every `.cddl` file found
+/// by the recursive lint discovery (ignore files honoured, hidden entries and `.git`
+/// skipped) and writes `<output>/<relative path with extension md>`, mirroring the
+/// source tree. Missing directories are created and existing files overwritten.
+/// Prints one line per written file.
 ///
-/// Directory input and `detailed` (per-rule files) are not supported yet and are
-/// reported as errors. Returns `false` after printing a message on any error.
+/// The complete list of output paths is planned before anything is written. A
+/// failure for one file is reported and the remaining files are still processed.
+/// `detailed` (per-rule files) is not supported yet and is reported as an error.
+/// Returns `false` after printing a message on any error.
 #[must_use]
 pub fn exec(
     path: &Path,
@@ -113,35 +120,93 @@ pub fn exec(
         print_error(path, "--detailed is not supported yet");
         return false;
     }
-    if path.is_dir() {
-        print_error(path, "directory input is not supported yet");
+    let Some(plan) = plan_outputs(path, output) else {
         return false;
+    };
+    let mut ok = true;
+    for item in &plan {
+        ok &= write_one(item);
     }
-    let source = match std::fs::read_to_string(path) {
+    ok
+}
+
+/// One planned rendering: a `.cddl` source and the Markdown file written for it.
+struct PlannedOutput {
+    /// The `.cddl` source file.
+    source: PathBuf,
+    /// The Markdown file to write.
+    target: PathBuf,
+}
+
+/// Plan every output for `path`, in deterministic discovery order.
+///
+/// Prints a message and returns `None` when nothing can be planned.
+fn plan_outputs(
+    path: &Path,
+    output: &Path,
+) -> Option<Vec<PlannedOutput>> {
+    if !path.is_dir() {
+        let Some(target) = output_file(path, output) else {
+            print_error(path, "input has no file name");
+            return None;
+        };
+        return Some(vec![PlannedOutput {
+            source: path.to_path_buf(),
+            target,
+        }]);
+    }
+    let scan = RecursiveScanOptions {
+        respect_ignore_files: true,
+        include_hidden: false,
+    };
+    let files = match discover_cddl_files(path, scan) {
+        Ok(files) => files,
+        Err(error) => {
+            print_error(path, &format!("cannot scan directory: {error}"));
+            return None;
+        },
+    };
+    if files.is_empty() {
+        print_error(path, "no .cddl files found");
+        return None;
+    }
+    let mut plan = Vec::with_capacity(files.len());
+    for source in files {
+        let Ok(relative) = source.strip_prefix(path) else {
+            print_error(&source, "file is outside the input directory");
+            return None;
+        };
+        let target = output.join(relative.with_extension("md"));
+        plan.push(PlannedOutput { source, target });
+    }
+    Some(plan)
+}
+
+/// Render and write one planned output; prints the result line or an error.
+fn write_one(item: &PlannedOutput) -> bool {
+    let source = match std::fs::read_to_string(&item.source) {
         Ok(source) => source,
         Err(error) => {
-            print_error(path, &format!("cannot read input: {error}"));
+            print_error(&item.source, &format!("cannot read input: {error}"));
             return false;
         },
     };
-    let Some(target) = output_file(path, output) else {
-        print_error(path, "input has no file name");
-        return false;
-    };
     let rendered = render_markdown(&source);
-    if let Err(error) = std::fs::create_dir_all(output) {
-        print_error(output, &format!("cannot create output directory: {error}"));
+    if let Some(parent) = item.target.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        print_error(parent, &format!("cannot create output directory: {error}"));
         return false;
     }
-    if let Err(error) = std::fs::write(&target, rendered) {
-        print_error(&target, &format!("cannot write output: {error}"));
+    if let Err(error) = std::fs::write(&item.target, rendered) {
+        print_error(&item.target, &format!("cannot write output: {error}"));
         return false;
     }
-    println!("{} {}", Emoji::new("📝", "Wrote"), target.display());
+    println!("{} {}", Emoji::new("📝", "Wrote"), item.target.display());
     true
 }
 
-/// The Markdown file written for `path`: `<output>/<stem>.md`.
+/// The Markdown file written for a single input file: `<output>/<stem>.md`.
 fn output_file(
     path: &Path,
     output: &Path,

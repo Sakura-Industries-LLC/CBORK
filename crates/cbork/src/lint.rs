@@ -763,7 +763,7 @@ const CDDL_FILE_EXTENSION: &str = "cddl";
 /// when `scan.respect_ignore_files` is `true`. Hidden entries are
 /// skipped unless `scan.include_hidden` is `true`. `.git` directories
 /// are always filtered out. The result is deterministically ordered.
-fn discover_cddl_files(
+pub(crate) fn discover_cddl_files(
     root: &Path,
     scan: RecursiveScanOptions,
 ) -> anyhow::Result<Vec<PathBuf>> {
