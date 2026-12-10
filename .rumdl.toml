@@ -1,5 +1,6 @@
 [global]
 disable = ["MD060", "MD041"]
+exclude = ["crates/cbork/tests/fixtures/docs/expected/"]
 
 [MD003]
 style = "atx"
