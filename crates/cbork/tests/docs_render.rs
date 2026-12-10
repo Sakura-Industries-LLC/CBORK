@@ -2,20 +2,50 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Fixture tests for whole-file Markdown rendering.
+//! Fixture tests for Markdown documentation rendering.
 //!
 //! Every `.cddl` file under `tests/fixtures/docs/input/` is rendered with
 //! [`cbork::docs::render_markdown`] and compared byte-for-byte with the file
 //! at the same relative path, extension `md`, under
 //! `tests/fixtures/docs/expected/dir/`. Expected files without a matching
 //! input fail the test too.
+//!
+//! [`cbork::docs::exec`] is run on a single input file into a fresh temporary
+//! directory, and the written tree is compared with `expected/file/`.
 
 #![allow(clippy::expect_used, reason = "Allowed in tests")]
 
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
+
+/// A unique, empty-at-start temporary directory that is removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cbork-docs-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        if path.exists() {
+            std::fs::remove_dir_all(&path).expect("remove stale temporary directory");
+        }
+        std::fs::create_dir_all(&path).expect("create temporary directory");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Best-effort cleanup: a failure to remove must not mask the test result.
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from("tests/fixtures/docs")
@@ -77,4 +107,83 @@ fn whole_file_rendering_matches_expected_tree() {
         orphans.is_empty(),
         "expected files without an input: {orphans:?}"
     );
+}
+
+/// Assert that `actual` holds exactly the files of `expected`, byte-for-byte.
+fn assert_same_tree(
+    actual: &Path,
+    expected: &Path,
+) {
+    let actual_names = files_below(actual);
+    let expected_names = files_below(expected);
+    assert_eq!(actual_names, expected_names, "written file set differs");
+    for name in &expected_names {
+        let written = std::fs::read(actual.join(name)).expect("readable written file");
+        let wanted = std::fs::read(expected.join(name)).expect("readable expected file");
+        assert_eq!(written, wanted, "{} differs from expected", name.display());
+    }
+}
+
+#[test]
+fn single_file_exec_matches_expected_tree() {
+    let temp = TempDir::new("file");
+    let output = temp.0.join("nested/out");
+    let input = fixtures_dir().join("input/schema.cddl");
+    assert!(cbork::docs::exec(&input, &output, false));
+    assert_same_tree(&output, &fixtures_dir().join("expected/file"));
+}
+
+#[test]
+fn single_file_exec_overwrites_and_leaves_other_files() {
+    let temp = TempDir::new("overwrite");
+    let output = temp.0.clone();
+    std::fs::write(output.join("schema.md"), "stale\n").expect("write stale output");
+    std::fs::write(output.join("other.txt"), "keep\n").expect("write unrelated file");
+    let input = fixtures_dir().join("input/schema.cddl");
+    assert!(cbork::docs::exec(&input, &output, false));
+    let expected = std::fs::read(fixtures_dir().join("expected/file/schema.md"))
+        .expect("readable expected file");
+    assert_eq!(
+        std::fs::read(output.join("schema.md")).expect("readable output"),
+        expected
+    );
+    assert_eq!(
+        std::fs::read_to_string(output.join("other.txt")).expect("readable unrelated file"),
+        "keep\n"
+    );
+}
+
+#[test]
+fn missing_input_fails_and_writes_nothing() {
+    let temp = TempDir::new("missing");
+    let output = temp.0.join("out");
+    let input = fixtures_dir().join("input/does-not-exist.cddl");
+    assert!(!cbork::docs::exec(&input, &output, false));
+    assert!(!output.exists(), "output directory must not be created");
+}
+
+#[test]
+fn unsupported_modes_fail_and_write_nothing() {
+    let temp = TempDir::new("unsupported");
+    let output = temp.0.join("out");
+    assert!(!cbork::docs::exec(
+        &fixtures_dir().join("input"),
+        &output,
+        false
+    ));
+    assert!(!cbork::docs::exec(
+        &fixtures_dir().join("input/schema.cddl"),
+        &output,
+        true
+    ));
+    assert!(!output.exists(), "output directory must not be created");
+}
+
+#[test]
+fn blocked_target_fails() {
+    let temp = TempDir::new("blocked");
+    let blocker = temp.0.join("file-not-dir");
+    std::fs::write(&blocker, "x").expect("write blocking file");
+    let input = fixtures_dir().join("input/schema.cddl");
+    assert!(!cbork::docs::exec(&input, &blocker.join("out"), false));
 }

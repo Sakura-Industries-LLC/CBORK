@@ -13,7 +13,10 @@
 //! [`cbork_cddl_compiler::transform_to_markdown`], so the two never
 //! disagree on what is documentation.
 
+use std::path::{Path, PathBuf};
+
 use cbork_cddl_compiler::{SyntheticLineKind, transform_to_markdown};
+use console::Emoji;
 
 /// Info string written after the opening fence of every CDDL block.
 const FENCE_INFO: &str = "cddl";
@@ -90,6 +93,75 @@ pub fn render_markdown(source: &str) -> String {
     let mut text = content.join("\n");
     text.push('\n');
     text
+}
+
+/// Execute the `cbork docs` subcommand.
+///
+/// Renders the `.cddl` file at `path` with [`render_markdown`] and writes it to
+/// `<output>/<stem>.md`, creating `output` when it is missing and overwriting an
+/// existing file of that name. Prints one line naming the written file.
+///
+/// Directory input and `detailed` (per-rule files) are not supported yet and are
+/// reported as errors. Returns `false` after printing a message on any error.
+#[must_use]
+pub fn exec(
+    path: &Path,
+    output: &Path,
+    detailed: bool,
+) -> bool {
+    if detailed {
+        print_error(path, "--detailed is not supported yet");
+        return false;
+    }
+    if path.is_dir() {
+        print_error(path, "directory input is not supported yet");
+        return false;
+    }
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            print_error(path, &format!("cannot read input: {error}"));
+            return false;
+        },
+    };
+    let Some(target) = output_file(path, output) else {
+        print_error(path, "input has no file name");
+        return false;
+    };
+    let rendered = render_markdown(&source);
+    if let Err(error) = std::fs::create_dir_all(output) {
+        print_error(output, &format!("cannot create output directory: {error}"));
+        return false;
+    }
+    if let Err(error) = std::fs::write(&target, rendered) {
+        print_error(&target, &format!("cannot write output: {error}"));
+        return false;
+    }
+    println!("{} {}", Emoji::new("📝", "Wrote"), target.display());
+    true
+}
+
+/// The Markdown file written for `path`: `<output>/<stem>.md`.
+fn output_file(
+    path: &Path,
+    output: &Path,
+) -> Option<PathBuf> {
+    let stem = path.file_stem()?;
+    let mut name = stem.to_os_string();
+    name.push(".md");
+    Some(output.join(name))
+}
+
+/// Print a `cbork docs` error for `path`.
+fn print_error(
+    path: &Path,
+    message: &str,
+) {
+    println!(
+        "{} {}: {message}",
+        Emoji::new("🚨", "Docs Error"),
+        path.display()
+    );
 }
 
 /// Push one blank line unless the output is empty or already ends with a blank line.
