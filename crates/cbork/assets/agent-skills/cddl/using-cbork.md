@@ -22,6 +22,7 @@ It explains which subcommand to run when, how to wire cbork into CI or pre-commi
 | `cbork lint --doc FILE` | You also want the documentation lint pass; required when the file uses `;!` doc comments and is meant to ship.     |
 | `cbork render FILE`     | You want the effective CDDL that the compiler actually reasons about (named rules, generics, sockets, plug choices, nested control operators expanded). |
 | `cbork validate SCHEMA DATA` | You have raw CBOR bytes and want to check them against a compiled schema.                                     |
+| `cbork docs -o DIR PATH` | You want `;!` documentation comments rendered to Markdown files, one per `.cddl` file (`--detailed` adds one per rule). |
 | `cbork decode DATA`     | You want to inspect raw CBOR in an EDN-like tree before or after validation.                                       |
 | `cbork why CODE`        | You want the standards rationale behind a diagnostic.                                                              |
 | `cbork xref TERM`       | You want to look up a CDDL term, operator, or standards concept.                                                   |
@@ -69,6 +70,15 @@ Read it when:
 
 The rendered output is also what drives the `.within` and `.and` subtype diagnostics —
 so a clean render and a clean lint are closely related.
+
+## Docs mode
+
+`cbork docs [--detailed] --output DIR PATH` writes `DIR/<name>.md` for one `.cddl` file,
+or for every `.cddl` file under a directory, mirroring the source tree.
+`;!` lines become Markdown prose; all other CDDL content is kept in fenced `cddl` code blocks.
+With `--detailed`, each file is also compiled and `<name>-<rule>.md` is written for every rule defined in it,
+holding the rule's level-3 section.
+Run `cbork lint --doc` first so the rendered documentation is well formed.
 
 ## Validate mode
 

@@ -89,6 +89,9 @@ Parse/usage errors that occur before a subcommand runs
   Explicit file paths are always linted, even when they would be ignored during a recursive scan.
 * **Effective rendering** — `cbork render` expands named rules, generics, sockets, plug choices,
   and nested control operators into a readable concrete view; the same renderer drives `.within` and `.and` diagnostics.
+* **Markdown documentation** — `cbork docs` renders `;!` documentation comments as Markdown prose
+  and keeps all other CDDL content in fenced `cddl` code blocks, one `.md` file per `.cddl` file;
+  `--detailed` also writes one file per rule.
 * **Custom control operators** — support for the full RFC 8610 / RFC 9165 operator set plus an unofficial CBOR-ecosystem annotation
   family (`.x-enc`, `.x-hash`, `.x-compressed`, `.x-brotli`/`.x-zstd`/`.x-gzip`/`.x-deflate`).
 * **CBORK compiler directives** — `;@ CBORK: Library` / `;@ CBORK: Export` / `;@ CBORK: Extern` extend CDDL with first-party
@@ -228,6 +231,9 @@ the tool synthesizes the documentation blocks into a Markdown document
 runs [`rumdl`][rumdl] against the result, and translates the lint warnings back to CDDL-anchored diagnostics.
 A module-level (file-level) documentation block must open with a level-1 heading; exported
 (`;@ CBORK: Export`) definitions must each carry their own definition-level block.
+
+`cbork docs` renders the same documentation blocks to Markdown files;
+see [`crates/cbork/README.md`](crates/cbork/README.md#rendering-documentation-with-cbork-docs).
 
 [rumdl]: https://github.com/Sakura-Industries-LLC/rumdl
 
