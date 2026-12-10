@@ -164,15 +164,92 @@ fn missing_input_fails_and_writes_nothing() {
 }
 
 #[test]
-fn detailed_mode_fails_and_writes_nothing() {
-    let temp = TempDir::new("unsupported");
+fn single_file_detailed_exec_matches_expected_tree() {
+    let temp = TempDir::new("file-detailed");
     let output = temp.0.join("out");
-    assert!(!cbork::docs::exec(
+    assert!(cbork::docs::exec(
         &fixtures_dir().join("input/schema.cddl"),
         &output,
         true
     ));
-    assert!(!output.exists(), "output directory must not be created");
+    assert_same_tree(&output, &fixtures_dir().join("expected/file-detailed"));
+}
+
+#[test]
+fn directory_detailed_exec_matches_expected_tree() {
+    let temp = TempDir::new("dir-detailed");
+    let output = temp.0.join("out");
+    assert!(cbork::docs::exec(
+        &fixtures_dir().join("input"),
+        &output,
+        true
+    ));
+    assert_same_tree(&output, &fixtures_dir().join("expected/dir-detailed"));
+}
+
+#[test]
+fn detailed_rule_files_are_excerpts_of_whole_file() {
+    let expected_root = fixtures_dir().join("expected/dir-detailed");
+    let whole_files = files_below(&fixtures_dir().join("expected/dir"));
+    for name in files_below(&expected_root) {
+        if whole_files.contains(&name) {
+            continue;
+        }
+        let rule_text = std::fs::read_to_string(expected_root.join(&name)).expect("readable");
+        let file_name = name.to_string_lossy().into_owned();
+        let whole_name = whole_files
+            .iter()
+            .filter(|whole| {
+                let stem = whole.with_extension("").to_string_lossy().into_owned();
+                file_name.starts_with(&format!("{stem}-"))
+            })
+            .max_by_key(|whole| whole.as_os_str().len())
+            .expect("per-rule file has a whole-file output");
+        let whole = std::fs::read_to_string(expected_root.join(whole_name)).expect("readable");
+        assert!(rule_text.ends_with('\n') && !rule_text.ends_with("\n\n"));
+        for part in rule_text.split("\n\n### ") {
+            let excerpt = part.trim_end_matches('\n');
+            assert!(
+                whole.contains(excerpt.trim_start_matches("### ")),
+                "{file_name}: section is not an excerpt of {whole_name:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn detailed_collision_writes_nothing() {
+    let temp = TempDir::new("collision");
+    let input = temp.0.join("src");
+    std::fs::create_dir_all(&input).expect("create input directory");
+    std::fs::write(input.join("a.cddl"), "b = int\n").expect("write a.cddl");
+    std::fs::write(input.join("a-b.cddl"), "x = int\n").expect("write a-b.cddl");
+    let output = temp.0.join("out");
+    assert!(!cbork::docs::exec(&input, &output, true));
+    assert!(!output.exists(), "nothing may be written on a collision");
+}
+
+#[test]
+fn detailed_compile_failure_keeps_whole_file_output() {
+    let temp = TempDir::new("compile-failure");
+    let input = temp.0.join("src");
+    std::fs::create_dir_all(&input).expect("create input directory");
+    std::fs::write(input.join("bad.cddl"), ";! # Bad\nbad = [\n").expect("write bad.cddl");
+    std::fs::write(input.join("good.cddl"), "good = int\n").expect("write good.cddl");
+    let output = temp.0.join("out");
+    assert!(!cbork::docs::exec(&input, &output, true));
+    assert_eq!(
+        files_below(&output),
+        BTreeSet::from([
+            PathBuf::from("bad.md"),
+            PathBuf::from("good-good.md"),
+            PathBuf::from("good.md"),
+        ])
+    );
+    assert_eq!(
+        std::fs::read_to_string(output.join("bad.md")).expect("readable output"),
+        "# Bad\n\n```cddl\nbad = [\n```\n"
+    );
 }
 
 #[test]

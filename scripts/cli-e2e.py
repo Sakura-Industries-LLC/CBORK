@@ -276,4 +276,16 @@ with tempfile.TemporaryDirectory(prefix="cbork-cli-docs-dir-") as tmp:
     for rel in expected_files:
         assert (output / rel).read_bytes() == (expected_root / rel).read_bytes(), rel
 
+# `docs --detailed` also writes one `<stem>-<rule>.md` per rule beside each `<stem>.md`.
+with tempfile.TemporaryDirectory(prefix="cbork-cli-docs-detailed-") as tmp:
+    output = Path(tmp) / "out"
+    code, out, err = run("docs", "--detailed", "--output", output, docs_fixtures / "input")
+    assert code == 0, (code, out, err)
+    expected_root = docs_fixtures / "expected/dir-detailed"
+    written = sorted(p.relative_to(output) for p in output.rglob("*") if p.is_file())
+    expected_files = sorted(p.relative_to(expected_root) for p in expected_root.rglob("*") if p.is_file())
+    assert written == expected_files, (written, expected_files)
+    for rel in expected_files:
+        assert (output / rel).read_bytes() == (expected_root / rel).read_bytes(), rel
+
 print("CBORK CLI end-to-end checks passed")

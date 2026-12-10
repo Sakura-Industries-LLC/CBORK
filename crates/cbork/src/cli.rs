@@ -616,7 +616,7 @@ stub_command!(Coverage, "Measure schema/vector coverage.");
 #[derive(Debug, Clone, Bpaf)]
 #[bpaf(command)]
 struct Docs {
-    /// Also write one `<name>-<rule>.md` file per rule (not supported yet).
+    /// Also write one `<name>-<rule>.md` file per rule defined in each file.
     #[bpaf(long)]
     detailed: bool,
 
