@@ -13,7 +13,7 @@ rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
 
 The Linux and macOS builds use [cargo-zigbuild] with Zig for both Rust linking and C compilation.
 The Windows build uses [cargo-xwin] with Clang, LLD, and LLVM tools.
-Cargo-xwin can provision the Microsoft CRT and Windows SDK.
+Cargo-xwin can provision the Microsoft CRT and Windows SDK, so the Windows build may reach any host.
 Its documentation links to their license terms.
 
 ```sh
@@ -22,7 +22,7 @@ cargo install --locked cargo-zigbuild cargo-xwin
 
 ## Linux x86-64
 
-```starlark release x86_64-unknown-linux-musl name=linux-x86-64
+```starlark linux-x86-64 tags=[release,x86_64-unknown-linux-musl] runnable
 load("../../scripts/kizz/rust.star", "build_with_zig")
 
 build_with_zig("x86_64-unknown-linux-musl")
@@ -32,7 +32,7 @@ build_with_zig("x86_64-unknown-linux-musl")
 
 The settings from the release workflow support kernels with up to 64 KiB pages and keep atomics inline when compiling jemalloc.
 
-```starlark release aarch64-unknown-linux-musl name=linux-arm64
+```starlark linux-arm64 tags=[release,aarch64-unknown-linux-musl] runnable
 load("../../scripts/kizz/rust.star", "build_with_zig")
 
 build_with_zig("aarch64-unknown-linux-musl", {
@@ -46,11 +46,12 @@ build_with_zig("aarch64-unknown-linux-musl", {
 
 ## Windows x86-64
 
-```starlark release x86_64-pc-windows-msvc name=windows-x86-64
+```starlark windows-x86-64 tags=[release,x86_64-pc-windows-msvc] runnable
 load("../../scripts/kizz/rust.star", "build_release")
 
 env.inherit("XWIN_CACHE_DIR")
-build_release("x86_64-pc-windows-msvc", ["xwin", "build"])
+# Cargo-xwin downloads the Microsoft CRT and Windows SDK from Microsoft's servers when its cache lacks them.
+build_release("x86_64-pc-windows-msvc", ["xwin", "build"], network = True)
 ```
 
 ## macOS
@@ -63,7 +64,7 @@ Set `MACOSX_DEPLOYMENT_TARGET` to override it.
 
 ### ARM64
 
-```starlark release aarch64-apple-darwin name=macos-arm64
+```starlark macos-arm64 tags=[release,aarch64-apple-darwin] runnable
 load("../../scripts/kizz/rust.star", "build_macos")
 
 build_macos("aarch64-apple-darwin")
@@ -71,7 +72,7 @@ build_macos("aarch64-apple-darwin")
 
 ### x86-64
 
-```starlark release x86_64-apple-darwin name=macos-x86-64
+```starlark macos-x86-64 tags=[release,x86_64-apple-darwin] runnable
 load("../../scripts/kizz/rust.star", "build_macos")
 
 build_macos("x86_64-apple-darwin")

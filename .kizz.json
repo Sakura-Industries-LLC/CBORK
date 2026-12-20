@@ -3,44 +3,19 @@
   "$format": 1,
   "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "order": {
-    "$format": 1,
-    "edges": [
-      {
-        "after": "kizz.md#markdown",
-        "before": "kizz.md#project-dictionary"
-      },
-      {
-        "after": "kizz.md#markdown",
-        "before": "kizz.md#sync-mise"
-      },
-      {
-        "after": "kizz.md#native",
-        "before": "kizz.md#project-dictionary"
-      },
-      {
-        "after": "kizz.md#native",
-        "before": "kizz.md#rust-tests"
-      },
-      {
-        "after": "kizz.md#native",
-        "before": "kizz.md#sync-mise"
-      },
-      {
-        "after": "kizz.md#project-dictionary",
-        "before": "kizz.md#sync-mise"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#native"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#project-dictionary"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#sync-mise"
-      }
-    ]
+    "$format": 2,
+    "targets": {
+      "fix ci": [
+        "kizz.md#sync-mise",
+        "kizz.md#rust-format",
+        "kizz.md#clippy",
+        "kizz.md#project-dictionary",
+        "kizz.md#markdown",
+        "kizz.md#native",
+        "kizz.md#spelling",
+        "kizz.md#dependency-policy",
+        "kizz.md#rust-tests"
+      ]
+    }
   }
 }
