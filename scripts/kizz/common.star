@@ -1,7 +1,9 @@
-def command(*args, **options):
+load("stdlib.star", "python_run")
+
+def command(*args, expect = [0], stream = True, **options):
     env.inherit("PATH", "HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME")
-    run(args, expect = [0], stream = True, **options)
+    return run(args, expect = expect, stream = stream, **options)
 
-
-def python(*args):
-    command("python3", args, ignore = ["re:/__pycache__(/|$)"])
+def python(script, *args, **options):
+    env.inherit("PATH", "HOME", "TMPDIR")
+    return python_run(script, args, **options)
